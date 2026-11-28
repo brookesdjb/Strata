@@ -4638,6 +4638,7 @@ struct InkCudaRunner {
 
         // 3. Fused Q, K, V, R, Gate_Attn, Sinks projections (+ Dynamic K/V ShortConv tap projections)
         prof_mark_end(0); prof_mark_start();
+        abl.probe(st, in_q, M, visit, 0);   // --project stats only (STRATA_INK_ABLATE_STAT=1): attention input along v
         const bool share_qkv = (in_q == in_k && in_q == in_v);
         // Q8_0 dense matrices: one fused launch (one activation quantization) at any batch size, prefill chunks included
         const bool q8f_dense = (m.tinfo(p + ".attn.wq_du.weight").fmt == FMT_Q8_0F);
@@ -5494,6 +5495,7 @@ struct InkCudaRunner {
         }
         prof_mark_end(0); prof_mark_start();
         dbg_hash(visit * 4 + 1, moe_in_ptr, M, kInkHidden);
+        abl.probe(st, moe_in_ptr, M, visit, 1);   // --project stats only: MoE input along v
 
         if (lm_stop_at_router) {
             launch_ink_moe_router(

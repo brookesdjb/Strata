@@ -56,12 +56,30 @@ __global__ void k_ink_ablate(float* __restrict__ h, const float* __restrict__ v,
     }
 }
 
+// probe (debug, STRATA_INK_ABLATE_STAT=1): relative component of a sublayer input x (after the depth mix, controller and input norm) along v: |x.v| / |x|.
+// pstat[2*site] += that, pstat[2*site+1] += 1; site = visit*2 + (0 attention input, 1 MoE input). Reads x only.
+__global__ void k_ink_ablate_probe(const float* __restrict__ x, const float* __restrict__ v, float* __restrict__ pstat, int site) {
+    const float* r = x + (size_t) blockIdx.x * kAblHidden;
+    float dot = 0.0f, ss = 0.0f;
+    for (int d = threadIdx.x; d < kAblHidden; d += kAblThreads) { dot = fmaf(r[d], v[d], dot); ss = fmaf(r[d], r[d], ss); }
+    __shared__ float pd[kAblThreads / 32], ps[kAblThreads / 32];
+    for (int o = 16; o > 0; o >>= 1) { dot += __shfl_xor_sync(0xffffffffu, dot, o); ss += __shfl_xor_sync(0xffffffffu, ss, o); }
+    if ((threadIdx.x & 31) == 0) { pd[threadIdx.x >> 5] = dot; ps[threadIdx.x >> 5] = ss; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float a = 0.0f, b = 0.0f;
+        for (int i = 0; i < kAblThreads / 32; ++i) { a += pd[i]; b += ps[i]; }
+        if (b > 0.0f) { atomicAdd(&pstat[2 * site], fabsf(a) / sqrtf(b)); atomicAdd(&pstat[2 * site + 1], 1.0f); }
+    }
+}
+
 struct InkAblateDev {
     bool on = false;
     InkAblateCfg cfg;
     InkAblateDirs host;
     float* d_dir = nullptr;    // [rows * 2304], allocated once
     float* d_stat = nullptr;   // [kAblStatSites * 2] or nullptr
+    float* d_pstat = nullptr;  // [96 * 2] or nullptr (probes of the sublayer inputs)
 
     // Uploads the directions (call once, outside any graph capture). Frees the old ones first (only legal while no graph uses them).
     bool setup(const InkAblateCfg& c, std::string& err) {
@@ -79,6 +97,8 @@ struct InkAblateDev {
         if (e && e[0] == '1') {
             if (cudaMalloc(&d_stat, sizeof(float) * 2 * kAblStatSites) != cudaSuccess) { err = "--project: no memory for the statistics"; cudaGetLastError(); release(); return false; }
             cudaMemset(d_stat, 0, sizeof(float) * 2 * kAblStatSites);
+            if (cudaMalloc(&d_pstat, sizeof(float) * 2 * 96) != cudaSuccess) { err = "--project: no memory for the statistics"; cudaGetLastError(); release(); return false; }
+            cudaMemset(d_pstat, 0, sizeof(float) * 2 * 96);
         }
         cfg = c;
         host = std::move(d);
@@ -88,7 +108,8 @@ struct InkAblateDev {
     void release() {
         if (d_dir) cudaFree(d_dir);
         if (d_stat) cudaFree(d_stat);
-        d_dir = nullptr; d_stat = nullptr; on = false;
+        if (d_pstat) cudaFree(d_pstat);
+        d_dir = nullptr; d_stat = nullptr; d_pstat = nullptr; on = false;
     }
     // kind: 0 after the attention write, 1 after the MoE write (visit 0..47); kind -1: the embedding.
     void apply(cudaStream_t st, float* d_cur, int M, int visit, int kind) const {
@@ -96,6 +117,13 @@ struct InkAblateDev {
         const int row = kind < 0 ? host.embed_row : host.visit_row[visit];
         if (row < 0) return;
         k_ink_ablate<<<M, kAblThreads, 0, st>>>(d_cur, d_dir + (size_t) row * kAblHidden, cfg.scale, d_stat, kind < 0 ? 96 : visit * 2 + kind);
+    }
+    // kind: 0 attention input, 1 MoE input of the visit. Only with STRATA_INK_ABLATE_STAT=1; reads x, changes nothing.
+    void probe(cudaStream_t st, const float* x, int M, int visit, int kind) const {
+        if (!on || d_pstat == nullptr || M <= 0) return;
+        const int row = host.visit_row[visit];
+        if (row < 0) return;
+        k_ink_ablate_probe<<<M, kAblThreads, 0, st>>>(x, d_dir + (size_t) row * kAblHidden, d_pstat, visit * 2 + kind);
     }
     void print_stats() const {
         if (!d_stat) return;
@@ -108,6 +136,13 @@ struct InkAblateDev {
                          s[4 * v + 1] > 0 ? s[4 * v] / s[4 * v + 1] : 0.0, s[4 * v + 1],
                          s[4 * v + 3] > 0 ? s[4 * v + 2] / s[4 * v + 3] : 0.0, s[4 * v + 3]);
         std::fprintf(stderr, "[ablate] embed %.5g (n=%.0f)\n", s[193] > 0 ? s[192] / s[193] : 0.0, s[193]);
+        float q[2 * 96];
+        if (d_pstat && cudaMemcpy(q, d_pstat, sizeof q, cudaMemcpyDeviceToHost) == cudaSuccess) {
+            std::fprintf(stderr, "[ablate] mean |x.v|/|x| of the sublayer inputs (after mix, controller and input norm)\n");
+            for (int v = 0; v < kAblVisits; ++v)
+                std::fprintf(stderr, "[ablate] input visit %2d  attn %.5g  moe %.5g\n", v,
+                             q[4 * v + 1] > 0 ? q[4 * v] / q[4 * v + 1] : 0.0, q[4 * v + 3] > 0 ? q[4 * v + 2] / q[4 * v + 3] : 0.0);
+        }
     }
     ~InkAblateDev() { release(); }
 };
