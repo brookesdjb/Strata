@@ -365,6 +365,34 @@ public:
     }
     std::string ablate_info() const override { return (initialized_ && runner_ && runner_->abl.on) ? strata::ink::ink_ablate_info(runner_->abl.cfg) : "off"; }
 
+    // ---- --dump-hidden (abl-dump) ----
+    bool hidden_dump_enable(bool on, std::string& err) override {
+        if (!initialized_ || !runner_) { err = "CUDA backend not initialized"; return false; }
+        if (!on) {
+            cudaStreamSynchronize(runner_->st);
+            if (runner_->dump_dev) { cudaFree(runner_->dump_dev); runner_->dump_dev = nullptr; }
+            return true;
+        }
+        if (model_.ls_active || model_.ep2_active) { err = "--dump-hidden does not work with a multi-GPU layer split or EP2"; return false; }
+        if (runner_->dump_dev) return true;
+        void* p = nullptr;
+        if (cudaMalloc(&p, (size_t)49 * strata::ink::kInkHidden * sizeof(float)) != cudaSuccess) { (void)cudaGetLastError(); err = "no memory for the hidden-state dump"; return false; }
+        cudaMemset(p, 0, (size_t)49 * strata::ink::kInkHidden * sizeof(float));
+        runner_->dump_dev = static_cast<float*>(p);
+        // drop CUDA graphs captured earlier: forward_seq does not take the graph path while the dump is on, but keep the cache clean
+        for (auto& e : runner_->graph_cache) if (e.exec) cudaGraphExecDestroy(e.exec);
+        runner_->graph_cache.clear();
+        return true;
+    }
+    bool hidden_dump_read(float* visits48, float* embed, std::string& err) override {
+        if (!initialized_ || !runner_ || !runner_->dump_dev) { err = "hidden-state dump is not enabled"; return false; }
+        const size_t D = strata::ink::kInkHidden;
+        INK_CK(cudaStreamSynchronize(runner_->st));
+        if (cudaMemcpy(visits48, runner_->dump_dev, 48 * D * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) { err = "copy of the hidden-state dump failed"; return false; }
+        if (embed && cudaMemcpy(embed, runner_->dump_dev + 48 * D, D * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) { err = "copy of the embedding dump failed"; return false; }
+        return true;
+    }
+
     bool tail_calib(std::vector<double>& sum, std::vector<uint64_t>& cnt, bool reset) override {
         auto& t = strata::ink::ink_tail_dev();
         sum.assign((size_t)24 * strata::ink::kInkHidden, 0.0);
@@ -1452,7 +1480,7 @@ public:
         auto run_single_slot_seq = [&](int slot, const std::vector<int>& idxs) {
             const int total_m = (int)idxs.size();
             // Opt-in RTX 5060 Ti Visit-Major Macro-Prefill (All-VRAM W=4096 or Layer-Major Coda) for long prompts (M >= 1024)!
-            if (total_m >= 1024 && !snap_active_[slot] && taps_out == nullptr &&
+            if (total_m >= 1024 && !snap_active_[slot] && taps_out == nullptr && !runner_->dump_dev &&
                 (runner_->can_allvram_macro_prefill() || runner_->can_layer_major_prefill())) {
                 bool any_img_all = false;
                 int first_want = total_m;

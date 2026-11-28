@@ -2529,6 +2529,7 @@ struct InkCudaRunner {
         }
     }
     float *d_taps[4] = {};            // [max_batch, 2304] taps at visits [5, 23, 41, 48]
+    float* dump_dev = nullptr;        // --dump-hidden: [49, 2304] device buffer (rows 0..47 = d_cur after the MoE write of each visit, row 48 = the embedding output), last row of the batch; nullptr = off (no work)
     float *d_taps_compact[4] = {};    // [tree_cap, 2304] compacted accepted-path taps for DSpark
     float *d_ctrl_cat = nullptr, *d_ctrl_gate = nullptr, *d_ctrl_gain = nullptr, *d_ctrl_forget = nullptr;
     float *d_attn_pm = nullptr, *d_attn_pl = nullptr, *d_attn_po = nullptr;  // Split-K FlashDecoding buffers
@@ -5669,6 +5670,14 @@ struct InkCudaRunner {
         int n_blocks = 0;
         int visit = 0;
 
+        // --dump-hidden (abl-dump): copy the last row of d_cur to dump_dev[row]; row v (0..47) = after the MoE write of visit v, row 48 = the embedding output. No-op when dump_dev is null.
+        auto maybe_dump = [&](int row) {
+            if (!dump_dev) return;
+            INK_CK(cudaMemcpyAsync(dump_dev + (size_t)row * kInkHidden, d_cur + (size_t)(M - 1) * kInkHidden,
+                                   (size_t)kInkHidden * 4, cudaMemcpyDeviceToDevice, st));
+        };
+        maybe_dump(48);
+
         auto maybe_tap = [&](int v, const float* src) {
             if (!want_taps) return;
             float* dst_tap = nullptr;
@@ -5685,7 +5694,7 @@ struct InkCudaRunner {
         };
 
         const bool pf_bf16_res = (!abl.on && mode == 0 && M >= 1024 && fp8_eng.cache_ready && fp8_eng.lt_ok &&
-                                  !m.ls_active && !rtx5090::exact_mode_on() && !dbg_hash_on &&
+                                  !m.ls_active && !rtx5090::exact_mode_on() && !dbg_hash_on && !dump_dev &&
                                   (((M + 31) & ~31) <= max_batch) && (((M + 31) & ~31) <= fp8_eng.max_m));
         const size_t blk_bytes = pf_bf16_res ? (n_hid * 2) : (n_hid * 4);
 
@@ -5696,6 +5705,7 @@ struct InkCudaRunner {
             }
             maybe_tap(visit, d_cur);
             run_visit(visit, ip, nullptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, pf_bf16_res);
+            maybe_dump(visit);
             ++visit;
         }
 
@@ -5747,6 +5757,7 @@ struct InkCudaRunner {
                 }
                 maybe_tap(visit, d_cur);
                 run_visit(visit, ip, (pass > 0) ? &bst : nullptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, pf_bf16_res);
+                maybe_dump(visit);
                 ++visit;
             }
         }
@@ -5759,6 +5770,7 @@ struct InkCudaRunner {
             }
             maybe_tap(visit, d_cur);
             run_visit(visit, ip, nullptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, pf_bf16_res);
+            maybe_dump(visit);
             ++visit;
         }
 
@@ -6555,7 +6567,7 @@ struct InkCudaRunner {
         INK_CK(cudaMemcpyAsync(d_tok_ids, slot_buf, (size_t)M * 4, cudaMemcpyHostToDevice, st));
         INK_CK(cudaMemcpyAsync(d_pos, h_pos, (size_t)M * 4, cudaMemcpyHostToDevice, st));
 
-        if (use_cuda_graph && !swa_in_host && !m.ls_active && !has_img_step && max_passes_override == 0 && M == 1 && slot0 == 0 && !m.hybrid.needs_eager() && !elastic_kv.needs_eager_for_pos(cur_max_pos)) {
+        if (use_cuda_graph && !dump_dev && !swa_in_host && !m.ls_active && !has_img_step && max_passes_override == 0 && M == 1 && slot0 == 0 && !m.hybrid.needs_eager() && !elastic_kv.needs_eager_for_pos(cur_max_pos)) {
             GraphKey key{M, 0, want_taps ? 1 : 0, (int)kv_dtype};
             cudaGraphExec_t exec = nullptr;
             for (const auto& e : graph_cache) if (e.key == key) { exec = e.exec; break; }
