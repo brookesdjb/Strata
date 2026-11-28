@@ -141,6 +141,12 @@ public:
     // calibration (spec calib=1): per layer the sum of the dropped experts' weighted outputs [24 x 2304] and the number of dropped slots [24]; reset zeroes them
     virtual bool tail_calib(std::vector<double>& sum, std::vector<uint64_t>& cnt, bool reset) { (void)sum; (void)cnt; (void)reset; return false; }
 
+    // --dump-hidden (abl-dump): while on, every forward_batch records, for the LAST token row of the batch, d_cur after the MoE write of each of the 48 visits
+    // (+ the embedding output) and takes the generic chronological path (no macro / layer-major prefill, no CUDA graph, no bf16-residual prefill).
+    // hidden_dump_enable(true) allocates, (false) frees; hidden_dump_read fills out[48*2304] (visits) and embed[2304] from the last forward_batch. Only the single-GPU CUDA backend has it.
+    virtual bool hidden_dump_enable(bool on, std::string& err) { (void)on; err = "this backend has no hidden-state dump (CUDA only)"; return false; }
+    virtual bool hidden_dump_read(float* visits48, float* embed, std::string& err) { (void)visits48; (void)embed; err = "this backend has no hidden-state dump (CUDA only)"; return false; }
+
     // Batched 48-visit forward across 1..64 active slots!
     // logits_out: [batch.count_logits(), vocab_unpadded] FP32 (already softcapped by 30*tanh(z/30) and sliced to 200058).
     virtual bool forward_batch(

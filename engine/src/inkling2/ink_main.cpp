@@ -462,6 +462,111 @@ static int cmd_dump_ref(const std::string& model_path, const std::string& out_pa
     return 0;
 }
 
+// ---- --dump-hidden (abl-dump; Interface A of the abliteration spec) ----
+// strata-inkling --dump-hidden OUT.npy --native MODEL --prompt-ids @IDS.txt [--kv fp8] [normal load flags]
+// IDS.txt: one prompt per line, token ids separated by spaces (already chat-templated).  Per prompt: the slot is reset, the whole prompt runs through the generic
+// chronological prefill (the SM120 fast set is switched off for this command; macro / layer-major prefill, CUDA graph and bf16-residual prefill are bypassed while
+// the dump is on), and d_cur after the MoE write of each of the 48 visits is kept for the LAST prompt token.
+// OUT.npy = float32 little-endian [n_prompts, 48, 2304] (NumPy v1, C order); OUT.npy.json = metadata; OUT.embed.npy = [n_prompts, 2304] (the embedding output).
+#ifndef INK_STR_
+#define INK_STR2_(x) #x
+#define INK_STR_(x) INK_STR2_(x)
+#endif
+#ifdef INKLING_GIT_SHA
+#define INK_DUMP_GIT_ INK_STR_(INKLING_GIT_SHA)
+#else
+#define INK_DUMP_GIT_ "unknown"
+#endif
+static bool dump_write_npy(const std::string& path, const float* data, const std::vector<size_t>& shape, std::string& err) {
+    std::string d = "{'descr': '<f4', 'fortran_order': False, 'shape': (";
+    for (size_t i = 0; i < shape.size(); ++i) { d += std::to_string(shape[i]); d += (shape.size() == 1 || i + 1 < shape.size()) ? "," : ""; if (i + 1 < shape.size()) d += " "; }
+    d += "), }";
+    size_t total = 10 + d.size() + 1;
+    d.append((64 - total % 64) % 64, ' ');
+    d += '\n';
+    const uint16_t hl = static_cast<uint16_t>(d.size());
+    size_t n = 1;
+    for (size_t x : shape) n *= x;
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) { err = "cannot write " + path; return false; }
+    const unsigned char magic[8] = {0x93, 'N', 'U', 'M', 'P', 'Y', 1, 0};
+    const unsigned char lenb[2] = {static_cast<unsigned char>(hl & 0xff), static_cast<unsigned char>(hl >> 8)};   // little-endian regardless of the host
+    bool ok = std::fwrite(magic, 1, 8, f) == 8 && std::fwrite(lenb, 1, 2, f) == 2 && std::fwrite(d.data(), 1, d.size(), f) == d.size() &&
+              std::fwrite(data, 4, n, f) == n;
+    ok = (std::fclose(f) == 0) && ok;
+    if (!ok) err = "short write to " + path;
+    return ok;
+}
+static std::string dump_json_escape(const std::string& s) {
+    std::string o;
+    for (char c : s) { if (c == '"' || c == '\\') o += '\\'; o += c; }
+    return o;
+}
+static int cmd_dump_hidden(const std::string& model_path, const std::string& out_path, const std::string& prompt_ids_text,
+                           const BackendOpts& bopts, bool force_cpu, const std::string& projection_json) {
+    if (prompt_ids_text.empty()) { fprintf(stderr, "--dump-hidden needs --prompt-ids @FILE (one prompt per line)\n"); return 2; }
+    std::vector<std::vector<int32_t>> prompts;
+    {
+        std::string err;
+        size_t pos = 0;
+        while (pos <= prompt_ids_text.size()) {
+            size_t nl = prompt_ids_text.find('\n', pos);
+            if (nl == std::string::npos) nl = prompt_ids_text.size();
+            std::string line = prompt_ids_text.substr(pos, nl - pos);
+            pos = nl + 1;
+            if (line.find_first_of("0123456789") == std::string::npos) continue;   // blank line
+            std::vector<int32_t> ids;
+            if (!parse_id_list(line, ids, err) || ids.empty()) { fprintf(stderr, "--dump-hidden: bad prompt line %zu: %s\n", prompts.size() + 1, err.c_str()); return 2; }
+            if ((int)ids.size() > bopts.max_ctx) { fprintf(stderr, "--dump-hidden: prompt %zu has %zu tokens, more than the context %d\n", prompts.size() + 1, ids.size(), bopts.max_ctx); return 2; }
+            prompts.push_back(std::move(ids));
+        }
+    }
+    if (prompts.empty()) { fprintf(stderr, "--dump-hidden: no prompt in the ids file\n"); return 2; }
+    if (force_cpu) { fprintf(stderr, "--dump-hidden is CUDA only\n"); return 2; }
+    // the generic path: the SM120 fast set (default on a measured card) is switched off before the backend reads its decision
+#ifdef _WIN32
+    _putenv_s("STRATA_INK_SM120", "0");
+#else
+    setenv("STRATA_INK_SM120", "0", 1);
+#endif
+    InkModelFile mf;
+    std::string err;
+    if (!mf.open(model_path, err, false, bopts.dspark_path)) { fprintf(stderr, "open: %s\n", err.c_str()); return 1; }
+    auto backend = make_default_backend(force_cpu, &bopts);
+    if (!backend->init(mf, bopts, err) || !backend->alloc_slot(0, bopts.max_ctx, bopts.kv_dtype, err)) {
+        fprintf(stderr, "init: %s\n", err.c_str());
+        return 1;
+    }
+    if (!backend->hidden_dump_enable(true, err)) { fprintf(stderr, "dump-hidden: %s\n", err.c_str()); return 1; }
+    const size_t D = 2304, NV = 48, NP = prompts.size();
+    const int32_t V = mf.m.c.vocab_unpadded;
+    std::vector<float> all(NP * NV * D), emb(NP * D), logits(static_cast<size_t>(V));
+    StepBatch batch;
+    for (size_t pi = 0; pi < NP; ++pi) {
+        const auto& ids = prompts[pi];
+        backend->reset_slot(0);
+        batch.clear();
+        for (size_t i = 0; i < ids.size(); ++i) batch.push(0, (int)i, ids[i], i + 1 == ids.size());
+        if (!backend->forward_batch(batch, logits.data(), nullptr, err)) { fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
+        if (!backend->hidden_dump_read(all.data() + pi * NV * D, emb.data() + pi * D, err)) { fprintf(stderr, "dump-hidden: %s\n", err.c_str()); return 1; }
+        for (size_t k = 0; k < NV * D; ++k) if (!std::isfinite(all[pi * NV * D + k])) { fprintf(stderr, "dump-hidden: non-finite value in prompt %zu\n", pi + 1); return 1; }
+        fprintf(stderr, "[dump-hidden] prompt %zu/%zu (%zu tokens)\n", pi + 1, NP, ids.size());
+    }
+    (void)backend->hidden_dump_enable(false, err);
+    if (!dump_write_npy(out_path, all.data(), {NP, NV, D}, err)) { fprintf(stderr, "dump-hidden: %s\n", err.c_str()); return 1; }
+    std::string embp = out_path;
+    if (embp.size() > 4 && embp.compare(embp.size() - 4, 4, ".npy") == 0) embp.resize(embp.size() - 4);
+    embp += ".embed.npy";
+    if (!dump_write_npy(embp, emb.data(), {NP, D}, err)) { fprintf(stderr, "dump-hidden: %s\n", err.c_str()); return 1; }
+    FILE* jf = std::fopen((out_path + ".json").c_str(), "wb");
+    if (!jf) { fprintf(stderr, "dump-hidden: cannot write %s.json\n", out_path.c_str()); return 1; }
+    fprintf(jf, "{\"capture\":\"post_moe_d_cur\",\"token\":\"last\",\"n_prompts\":%zu,\"n_visits\":%zu,\"hidden\":%zu,\"model\":\"%s\",\"projection\":%s,\"engine\":\"%s+%s\"}\n",
+            NP, NV, D, dump_json_escape(model_path).c_str(), projection_json.c_str(), INKLING_VERSION, INK_DUMP_GIT_);
+    std::fclose(jf);
+    printf("[dump-hidden] wrote %s [%zu,%zu,%zu] + .json + %s (backend=%s)\n", out_path.c_str(), NP, NV, D, embp.c_str(), backend->backend_name());
+    return 0;
+}
+
 // #6878: a prompt run as batches must give the logits the one-token steps give, at every position (the SWA K/V ring must not let a later token of
 // a batch overwrite a key an earlier query of that batch still reads).  --ring-check STRIDE: feed the prompt ids (a) in batches of INK_RING_CHECK_BATCH
 // tokens (default 4096, one forward_batch each) and (b) one token per forward, and compare the logits of every STRIDE-th position (and the last 8):
@@ -935,7 +1040,7 @@ int main(int argc, char** argv) {
     bool mode_serve = false, mode_bench = false, mode_selfcheck = false, mode_info = false, mode_export = false;
     bool verify_hash = false;
     bool vision_reader_given = false;
-    std::string info_file, export_file, export_dir, kld_ref, dump_ref, prompt_ids_str;
+    std::string info_file, export_file, export_dir, kld_ref, dump_ref, dump_hidden, prompt_ids_str;
     std::string tkl_corpus, tkl_cfgs, tkl_out, tkl_only, tgen_in, tgen_out, tgen_stop, tkl_calib, turbo_preset;
     int tkl_chunk = 2048;
     int bench_prompt = 64, bench_gen = 32, spec_check_n = 0, ring_check_stride = 0, batch_check_n = 0;
@@ -966,6 +1071,8 @@ int main(int argc, char** argv) {
             kld_ref = next();
         } else if (a == "--dump-ref") {
             dump_ref = next();
+        } else if (a == "--dump-hidden") {
+            dump_hidden = next();
         } else if (a == "--tail-kl") {
             tkl_corpus = next();
         } else if (a == "--tail-gen") {
@@ -1211,6 +1318,7 @@ int main(int argc, char** argv) {
     if (!tkl_corpus.empty()) return cmd_tail_kl(cfg.model_path, tkl_corpus, tkl_cfgs, tkl_out, tkl_chunk, tkl_only, cfg.bopts, cfg.force_cpu);
     if (!kld_ref.empty()) return cmd_kld_eval(cfg.model_path, kld_ref, cfg.bopts, cfg.force_cpu);
     if (!dump_ref.empty()) return cmd_dump_ref(cfg.model_path, dump_ref, prompt_ids_str, cfg.bopts, cfg.force_cpu);
+    if (!dump_hidden.empty()) return cmd_dump_hidden(cfg.model_path, dump_hidden, prompt_ids_str, cfg.bopts, cfg.force_cpu, "\"off\"");   // abl-project: pass the --project description here when the projection is on
     if (ring_check_stride > 0) {
         std::vector<int32_t> rc_ids;
         std::string rc_err;
