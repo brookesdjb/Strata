@@ -338,6 +338,33 @@ public:
         return true;
     }
 
+    // ---- --project (ink_ablate.h): start-time only; refuses what the hooks in run_visit do not cover ----
+    bool set_ablate(const std::string& file_scale, const std::string& dir, std::string& err) override {
+        if (!initialized_ || !runner_) { err = "CUDA backend not initialized"; return false; }
+        strata::ink::InkAblateCfg c;
+        if (!strata::ink::ink_ablate_parse_file_scale(file_scale, c.file, c.scale, err)) return false;
+        if (!strata::ink::ink_ablate_parse_dir(dir, c, err)) return false;
+        const int dev = model_.primary_gpu;
+        const auto& s120 = strata::ink::sm120_cfg(dev);
+        if (s120.any || ink_rtx5060ti_cfg(dev).enabled) {
+            err = "--project does not work with the SM120 / RTX 5060 Ti fast set (their prefill and fused kernels write the residual outside the hooks); start with STRATA_INK_SM120=0 and no STRATA_INK_SM120_* / STRATA_INK_5060TI_* parts";
+            return false;
+        }
+        if (model_.ls_active || model_.ep2_active) { err = "--project does not work with a multi-GPU layer split or EP2"; return false; }
+        c.on = true;
+        cudaStreamSynchronize(runner_->st);
+        if (!runner_->abl.setup(c, err)) return false;
+        // the CUDA graphs captured so far do not have the projection: drop them so the next step captures it
+        for (auto& e : runner_->graph_cache) if (e.exec) cudaGraphExecDestroy(e.exec);
+        runner_->graph_cache.clear();
+        for (auto& e : runner_->prefix_core_graph_cache) if (e.exec) cudaGraphExecDestroy(e.exec);
+        runner_->prefix_core_graph_cache.clear();
+        std::fprintf(stderr, "[inkling] projection on (%s, %zu direction rows, digest %016llx): h <- h - scale (h.v) v after the embedding and after every attention and MoE write; generic prefill only\n",
+                     strata::ink::ink_ablate_info(c).c_str(), (size_t) runner_->abl.host.rows, (unsigned long long) runner_->abl.host.digest);
+        return true;
+    }
+    std::string ablate_info() const override { return (initialized_ && runner_ && runner_->abl.on) ? strata::ink::ink_ablate_info(runner_->abl.cfg) : "off"; }
+
     bool tail_calib(std::vector<double>& sum, std::vector<uint64_t>& cnt, bool reset) override {
         auto& t = strata::ink::ink_tail_dev();
         sum.assign((size_t)24 * strata::ink::kInkHidden, 0.0);
@@ -2647,6 +2674,7 @@ private:
     }
 
     void cleanup() {
+        if (runner_ && runner_->abl.on) runner_->abl.print_stats();
         if (bspec_)  { bspec_->free_all(); bspec_.reset(); }
         if (vit_) { vit_->release(); vit_.reset(); }
         if (dspark_) { dspark_->free_all(); dspark_.reset(); }

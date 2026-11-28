@@ -937,6 +937,7 @@ int main(int argc, char** argv) {
     bool vision_reader_given = false;
     std::string info_file, export_file, export_dir, kld_ref, dump_ref, prompt_ids_str;
     std::string tkl_corpus, tkl_cfgs, tkl_out, tkl_only, tgen_in, tgen_out, tgen_stop, tkl_calib, turbo_preset;
+    std::string project_spec, project_dir;   // --project FILE[:SCALE] --project-dir single:V|per-visit (ink_ablate.h)
     int tkl_chunk = 2048;
     int bench_prompt = 64, bench_gen = 32, spec_check_n = 0, ring_check_stride = 0, batch_check_n = 0;
     float cli_temp = 0.0f;
@@ -980,6 +981,10 @@ int main(int argc, char** argv) {
             tkl_out = next();
         } else if (a == "--tail-chunk") {
             tkl_chunk = std::max(1, std::atoi(next().c_str()));
+        } else if (a == "--project") {
+            project_spec = next();
+        } else if (a == "--project-dir") {
+            project_dir = next();
         } else if (a == "--turbo") {
             turbo_preset = "turbo";
         } else if (a == "--turbo-max") {
@@ -1113,6 +1118,10 @@ int main(int argc, char** argv) {
                    "  --export-tokenizer PATH OUT_DIR\n"
                    "  --selfcheck [--native PATH] [--verify-hash] [--cpu] [--gpu N] [--gpus 1|2] [--kv auto|fp16|fp8|k8v8|k8v4]\n"
                    "  --bench --native PATH [--parallel 1..64] [--gpu N] [--gpus 1..4] [--layer-split auto|K1,K2,...] [--ep-split F] [--vram-experts-gb F] [--ram-experts-gb F] [--ssd-experts] [--vram-reserve-mib N] [--cpu-threads N] [--kv auto|fp16|fp8|k8v8|k8v4] [--kv-offload auto|on|off] [--prompt-len N] [--gen N]\n"
+                   "  --project FILE[:SCALE] --project-dir single:V|per-visit   CUDA only: after the embedding and after every attention and MoE write of the 48 visits, h <- h - SCALE (h.v) v (SCALE default 1;\n"
+                   "                          unit directions, so SCALE is the strength, not the file's norm). FILE: control-vector GGUF with f32 direction.<visit> (2304 values, visit 0..47).\n"
+                   "                          per-visit: visit v uses direction.v (a missing one is skipped; the embedding uses direction.0); single:V: direction.V everywhere.\n"
+                   "                          Start-time only. Refused with the SM120 / 5060 Ti fast set (use STRATA_INK_SM120=0) and with multi-GPU; prefill is the generic one. STRATA_INK_ABLATE_STAT=1 prints mean |h.v| per site at exit.\n"
                    "  --turbo | --turbo-max   opt-in router tail skip presets (answers differ slightly; CUDA and HIP; see docs/INKLING_TURBO.md)\n"
                    "  --kld-eval REF.bin --native PATH\n"
                    "  --serve --native PATH [--vision VISION] [--vision-reader auto|gpu|cpu] [--vision-idle-s N] [--dspark PATH] [--max-context N] [--parallel 1..64] [--gpu N] [--gpus 1..4] [--layer-split auto|K1,K2,...] [--kv auto|fp16|fp8|k8v8|k8v4] [--kv-offload auto|on|off] [--draft auto|dspark|off]\n",
@@ -1258,6 +1267,18 @@ int main(int argc, char** argv) {
         if (mode_serve) proto("ERR init: %s", err.c_str());
         else fprintf(stderr, "init: %s\n", err.c_str());
         return 1;
+    }
+
+    if (!project_spec.empty() || !project_dir.empty()) {
+        // --project: start-time only, so every refusal is an error here (never a silent run without it)
+        std::string perr;
+        if (project_spec.empty() || project_dir.empty()) perr = "--project and --project-dir go together";
+        else if (!backend->set_ablate(project_spec, project_dir, perr) && perr.empty()) perr = "--project failed";
+        if (!perr.empty()) {
+            if (mode_serve) proto("ERR init: %s", perr.c_str());
+            else fprintf(stderr, "init: %s\n", perr.c_str());
+            return 2;
+        }
     }
 
     if (const char* ts = std::getenv("STRATA_INK_TAIL_SKIP"); ts && ts[0] && std::string(ts) != "off" && std::string(ts) != "0") {

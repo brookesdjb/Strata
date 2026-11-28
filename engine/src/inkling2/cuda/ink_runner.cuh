@@ -4,6 +4,7 @@
 // Copyright (c) 2026 Niko1221 and the Strata contributors
 #pragma once
 
+#include "ink_ablate.cuh"      // opt-in --project (residual projection); off = no code runs
 #include "ink_attn.cuh"
 #include "ink_attn_shared.cuh"   // opt-in STRATA_INK_VERIFY_SHARED_KV: one KV read per verify step
 #include "ink_attn_tc.cuh"       // fast-only STRATA_INK_SM120_TC_ATTN: tensor-core split-K decode attention of the global visits
@@ -252,6 +253,7 @@ struct InkCudaModel {
     int peer_gpu = -1;
     bool ep2_active = false;
     bool ep2_p2p = false;
+    InkAblateDev abl;   // --project: the directions on the device (allocated once); abl.on = false by default
     float ep_split = 0.5f;
     // Multi-GPU Pipeline Layer-Split (--layer-split auto | K1,K2,...) across 2..4 GPUs (0 duplicated KV/experts!)
     static constexpr int kMaxStages = 4;
@@ -5395,6 +5397,7 @@ struct InkCudaRunner {
         } else {
             run_sconv_uniform(d_wo_raw, m.d_sconv_attn[ip], nullptr, d_cur, kInkHidden, 2 * kInkKVDim, 0, !is_blk_bnd);
         }
+        abl.apply(st, d_cur, M, visit, 0);   // --project: after the complete attention write (both variants above)
 
         dbg_hash(visit * 4 + 0, d_cur, M, kInkHidden);
         if (visit == dbg_tap_visit) { dbg_hash(193, d_q, M, kInkHeads * kInkHeadDim); dbg_hash(194, d_k, M, kInkKVDim); dbg_hash(195, d_v, M, kInkKVDim); dbg_hash(196, d_attn_out, M, kInkHeads * kInkHeadDim); dbg_hash(198, d_sinks, M, kInkHeads); }
@@ -5645,6 +5648,7 @@ struct InkCudaRunner {
                 run_sconv_uniform(d_moe_raw, m.d_sconv_mlp[ip], nullptr, d_cur, kInkHidden, 2 * kInkKVDim + kInkHidden, 0, true);
             }
         }
+        abl.apply(st, d_cur, M, visit, 1);   // --project: after the complete MoE write (every branch above)
         prof_mark_end(2);
         dbg_hash(visit * 4 + 3, cur_moe_ws->r_logits, M, kInkExperts);
         dbg_hash(visit * 4 + 2, d_cur, M, kInkHidden);
@@ -5659,6 +5663,7 @@ struct InkCudaRunner {
             m.embed_ptr(), ei.fmt,
             (const float*)m.trunk_ptr("model.llm.embed_norm.weight"),
             d_tok_ids, has_img_step ? d_is_img : nullptr, has_img_step ? d_img_emb : nullptr, d_cur, M, kInkHidden);
+        abl.apply(st, d_cur, M, 0, -1);   // --project: after the embedding
 
         const float* block_ptrs[8] = {};
         int n_blocks = 0;
@@ -5679,7 +5684,7 @@ struct InkCudaRunner {
             }
         };
 
-        const bool pf_bf16_res = (mode == 0 && M >= 1024 && fp8_eng.cache_ready && fp8_eng.lt_ok &&
+        const bool pf_bf16_res = (!abl.on && mode == 0 && M >= 1024 && fp8_eng.cache_ready && fp8_eng.lt_ok &&
                                   !m.ls_active && !rtx5090::exact_mode_on() && !dbg_hash_on &&
                                   (((M + 31) & ~31) <= max_batch) && (((M + 31) & ~31) <= fp8_eng.max_m));
         const size_t blk_bytes = pf_bf16_res ? (n_hid * 2) : (n_hid * 4);
@@ -5787,6 +5792,7 @@ struct InkCudaRunner {
     }
 
     bool can_layer_major_prefill() const noexcept {
+        if (abl.on) return false;   // --project: the generic chronological prefill only
         if (!ink_rtx5060ti_cfg(m.primary_gpu).prefill_lm || !sm120::available()) return false;
         if (m.ls_active || m.ep2_active || !m.hybrid.active || m.hybrid.ssd_only || m.hybrid.tier_on) return false;
         if (max_passes_override != 0 || m.n_host_experts == 0) return false;
@@ -5802,6 +5808,7 @@ struct InkCudaRunner {
             m.embed_ptr(), ei.fmt,
             (const float*)m.trunk_ptr("model.llm.embed_norm.weight"),
             d_tok_ids, has_img_step ? d_is_img : nullptr, has_img_step ? d_img_emb : nullptr, d_cur, M, kInkHidden);
+        abl.apply(st, d_cur, M, 0, -1);   // --project: after the embedding
 
         const float* block_ptrs[8] = {};
         int n_blocks = 0;
@@ -5900,6 +5907,7 @@ struct InkCudaRunner {
     }
 
     bool can_allvram_macro_prefill() const noexcept {
+        if (abl.on) return false;   // --project: the generic chronological prefill only
         if (!ink_rtx5060ti_cfg(m.primary_gpu).prefill_lm || !sm120::available()) return false;
         if (!m.all_sf4_vram || m.ls_active || m.ep2_active || max_passes_override != 0 || m.n_host_experts != 0) return false;
         return (d_pf_slab != nullptr && d_pf_slab_bytes >= (72ull << 20));

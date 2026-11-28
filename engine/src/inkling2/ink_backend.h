@@ -139,6 +139,10 @@ public:
     virtual bool set_tail_skip(const std::string& spec, std::string& err) { (void)spec; err = "this backend has no tail skip"; return false; }
     virtual bool tail_stats(std::vector<uint64_t>& out, bool reset) { (void)out; (void)reset; return false; }
     // calibration (spec calib=1): per layer the sum of the dropped experts' weighted outputs [24 x 2304] and the number of dropped slots [24]; reset zeroes them
+    // Opt-in residual projection (--project FILE[:SCALE] --project-dir single:V|per-visit, see ink_ablate.h). Start-time only: call once after init, before any step.
+    // Only the CUDA backend has it; every other backend answers with an error, so a request for it is never silently ignored.
+    virtual bool set_ablate(const std::string& file_scale, const std::string& dir, std::string& err) { (void)file_scale; (void)dir; err = "--project needs the CUDA backend (this is the " + std::string(backend_name()) + " backend)"; return false; }
+    virtual std::string ablate_info() const { return "off"; }   // "off" or "<single:V|per-visit>:<scale>" (INFO line field ablate=)
     virtual bool tail_calib(std::vector<double>& sum, std::vector<uint64_t>& cnt, bool reset) { (void)sum; (void)cnt; (void)reset; return false; }
 
     // Batched 48-visit forward across 1..64 active slots!
