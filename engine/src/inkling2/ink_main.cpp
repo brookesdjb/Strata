@@ -421,7 +421,8 @@ static int cmd_kld_eval(const std::string& model_path, const std::string& ref_pa
 
 // Dump teacher-forced FP32 reference logits for --kld-eval parity checks across formats & backends
 static int cmd_dump_ref(const std::string& model_path, const std::string& out_path,
-                        const std::string& prompt_ids_str, const BackendOpts& bopts, bool force_cpu) {
+                        const std::string& prompt_ids_str, const BackendOpts& bopts, bool force_cpu,
+                        const std::string& project_spec = std::string(), const std::string& project_dir = std::string()) {
     InkModelFile mf;
     std::string err;
     if (!mf.open(model_path, err, false, bopts.dspark_path)) { fprintf(stderr, "open: %s\n", err.c_str()); return 1; }
@@ -429,6 +430,10 @@ static int cmd_dump_ref(const std::string& model_path, const std::string& out_pa
     if (!backend->init(mf, bopts, err) || !backend->alloc_slot(0, bopts.max_ctx, bopts.kv_dtype, err)) {
         fprintf(stderr, "init: %s\n", err.c_str());
         return 1;
+    }
+    if (!project_spec.empty() || !project_dir.empty()) {   // --project: the reference logits of the projected run
+        if (project_spec.empty() || project_dir.empty()) { fprintf(stderr, "--project and --project-dir go together\n"); return 2; }
+        if (!backend->set_ablate(project_spec, project_dir, err)) { fprintf(stderr, "init: %s\n", err.empty() ? "--project failed" : err.c_str()); return 2; }
     }
     std::vector<int32_t> ids;
     if (!prompt_ids_str.empty()) {
@@ -1330,6 +1335,12 @@ int main(int argc, char** argv) {
     }
 #endif
 
+    if ((!project_spec.empty() || !project_dir.empty()) &&
+        (mode_info || mode_export || mode_selfcheck || mode_bench || !tkl_calib.empty() || !tgen_in.empty() || !tkl_corpus.empty() || !kld_ref.empty())) {
+        // --project works with --serve, the direct generation mode, --dump-ref and --dump-hidden only: never silently ignored
+        fprintf(stderr, "--project is not supported with this command (use --serve, a plain run with --gen, --dump-ref or --dump-hidden)\n");
+        return 2;
+    }
     if (mode_info) return cmd_info(info_file, cfg.vision_path, cfg.bopts.dspark_path);
     if (mode_export) return cmd_export_tokenizer(export_file, export_dir);
     if (mode_selfcheck) return cmd_selfcheck(cfg.model_path, cfg.force_cpu, verify_hash, cfg.bopts);
@@ -1337,7 +1348,7 @@ int main(int argc, char** argv) {
     if (!tgen_in.empty()) return cmd_tail_gen(cfg.model_path, tgen_in, tgen_out, tgen_stop, cfg.bopts, cfg.force_cpu);
     if (!tkl_corpus.empty()) return cmd_tail_kl(cfg.model_path, tkl_corpus, tkl_cfgs, tkl_out, tkl_chunk, tkl_only, cfg.bopts, cfg.force_cpu);
     if (!kld_ref.empty()) return cmd_kld_eval(cfg.model_path, kld_ref, cfg.bopts, cfg.force_cpu);
-    if (!dump_ref.empty()) return cmd_dump_ref(cfg.model_path, dump_ref, prompt_ids_str, cfg.bopts, cfg.force_cpu);
+    if (!dump_ref.empty()) return cmd_dump_ref(cfg.model_path, dump_ref, prompt_ids_str, cfg.bopts, cfg.force_cpu, project_spec, project_dir);
     if (!dump_hidden.empty()) return cmd_dump_hidden(cfg.model_path, dump_hidden, prompt_ids_str, cfg.bopts, cfg.force_cpu, project_spec, project_dir);
     if (ring_check_stride > 0) {
         std::vector<int32_t> rc_ids;
