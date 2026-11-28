@@ -346,7 +346,7 @@ public:
         if (!strata::ink::ink_ablate_parse_dir(dir, c, err)) return false;
         const int dev = model_.primary_gpu;
         const auto& s120 = strata::ink::sm120_cfg(dev);
-        if (s120.any || ink_rtx5060ti_cfg(dev).enabled) {
+        if (s120.any || strata::ink::ink_rtx5060ti_cfg(dev).enabled) {
             err = "--project does not work with the SM120 / RTX 5060 Ti fast set (their prefill and fused kernels write the residual outside the hooks); start with STRATA_INK_SM120=0 and no STRATA_INK_SM120_* / STRATA_INK_5060TI_* parts";
             return false;
         }

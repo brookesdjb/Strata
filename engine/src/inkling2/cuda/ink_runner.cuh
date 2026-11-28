@@ -253,7 +253,6 @@ struct InkCudaModel {
     int peer_gpu = -1;
     bool ep2_active = false;
     bool ep2_p2p = false;
-    InkAblateDev abl;   // --project: the directions on the device (allocated once); abl.on = false by default
     float ep_split = 0.5f;
     // Multi-GPU Pipeline Layer-Split (--layer-split auto | K1,K2,...) across 2..4 GPUs (0 duplicated KV/experts!)
     static constexpr int kMaxStages = 4;
@@ -2651,6 +2650,7 @@ struct InkCudaRunner {
     };
     std::vector<GraphEntry> graph_cache;
     std::vector<GraphEntry> prefix_core_graph_cache;
+    InkAblateDev abl;   // --project: the directions on the device (allocated once); abl.on = false by default
     // Every captured decode graph holds the K/V descriptor pointers and the lane it was captured with: when the K/V layout changes (elastic tier-1 growth, a new device cap)
     // or the cold-expert lane flips, ALL of them go, the 5060 Ti prefix+core graphs included. (Dropping only graph_cache left stale prefix+core graphs that read the freed
     // host K/V buffer: CUDA error 700 on the first prompt over 16K with PACK + CORE_GRAPH + elastic KV, found 11-26.)
