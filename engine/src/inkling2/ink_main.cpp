@@ -543,8 +543,8 @@ static int cmd_dump_hidden(const std::string& model_path, const std::string& out
     if (!project_spec.empty() || !project_dir.empty()) {
         if (project_spec.empty() || project_dir.empty()) { fprintf(stderr, "--project and --project-dir go together\n"); return 2; }
         if (!backend->set_ablate(project_spec, project_dir, err)) { fprintf(stderr, "init: %s\n", err.empty() ? "--project failed" : err.c_str()); return 2; }
-        InkAblateCfg pc; std::string pf; float ps = 1.0f; std::string perr;
-        if (!ink_ablate_parse_file_scale(project_spec, pf, ps, perr) || !ink_ablate_parse_dir(project_dir, pc, perr)) { fprintf(stderr, "%s\n", perr.c_str()); return 2; }
+        strata::ink::InkAblateCfg pc; std::string pf; float ps = 1.0f; std::string perr;
+        if (!strata::ink::ink_ablate_parse_file_scale(project_spec, pf, ps, perr) || !strata::ink::ink_ablate_parse_dir(project_dir, pc, perr)) { fprintf(stderr, "%s\n", perr.c_str()); return 2; }
         char sb[64]; snprintf(sb, sizeof sb, "%.9g", (double)ps);
         projection_json = "{\"file\":\"" + dump_json_escape(pf) + "\",\"scale\":" + sb + ",\"dir\":\"" + dump_json_escape(project_dir) + "\"}";
     }
