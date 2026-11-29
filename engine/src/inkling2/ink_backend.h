@@ -149,6 +149,13 @@ public:
         err = "--project-at / --project-read need the CUDA backend (this is the " + std::string(backend_name()) + " backend)";
         return false;
     }
+    // abl/steer: activation addition (--steer FILE:ALPHA --steer-at read|write --steer-dir single:V|per-visit [--steer-points ..] [--steer-norm rel|abs]), see ink_steer.h. Start-time only, after set_ablate_args.
+    virtual bool set_steer(const std::string& file_alpha, const std::string& at, const std::string& dir, const std::string& points, const std::string& norm, std::string& err) {
+        (void)file_alpha; (void)at; (void)dir; (void)points; (void)norm;
+        err = "--steer needs the CUDA backend (this is the " + std::string(backend_name()) + " backend)";
+        return false;
+    }
+    virtual std::string steer_info() const { return "off"; }   // INFO line field steer=
     virtual std::string ablate_info() const { return "off"; }   // "off" or "<single:V|per-visit>:<scale>" (INFO line field ablate=)
     virtual bool tail_calib(std::vector<double>& sum, std::vector<uint64_t>& cnt, bool reset) { (void)sum; (void)cnt; (void)reset; return false; }
 

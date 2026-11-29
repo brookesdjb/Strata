@@ -403,6 +403,35 @@ public:
                          (unsigned long long) runner_->rd_moe.host.digest);
         return true;
     }
+    // ---- --steer (ink_steer.h): activation addition at the read points or the write sites; start-time only, same refusals as --project ----
+    bool set_steer(const std::string& file_alpha, const std::string& at, const std::string& dir, const std::string& points, const std::string& norm, std::string& err) override {
+        if (!initialized_ || !runner_) { err = "CUDA backend not initialized"; return false; }
+        strata::ink::InkSteerCfg c;
+        if (!strata::ink::ink_steer_parse(file_alpha, at, dir, points, norm, c, err)) return false;
+        const int dev = model_.primary_gpu;
+        const auto& s120 = strata::ink::sm120_cfg(dev);
+        if (s120.any || strata::ink::ink_rtx5060ti_cfg(dev).enabled) {
+            err = "--steer does not work with the SM120 / RTX 5060 Ti fast set (their prefill and fused kernels write the residual outside the hooks); start with STRATA_INK_SM120=0 and no STRATA_INK_SM120_* / STRATA_INK_5060TI_* parts";
+            return false;
+        }
+        if (model_.ls_active || model_.ep2_active) { err = "--steer does not work with a multi-GPU layer split or EP2"; return false; }
+        cudaStreamSynchronize(runner_->st);
+        auto drop = [&]() { runner_->st_attn.release(); runner_->st_kv.release(); runner_->st_moe.release(); runner_->st_w.release(); };
+        if (c.at_read) {
+            if ((c.points & strata::ink::kSteerAttn) && !runner_->st_attn.setup(c, {"attn_in", "direction"}, err)) { drop(); return false; }
+            if ((c.points & strata::ink::kSteerKv) && !runner_->st_kv.setup(c, {"kv_in", "attn_in", "direction"}, err)) { drop(); return false; }
+            if ((c.points & strata::ink::kSteerMoe) && !runner_->st_moe.setup(c, {"moe_in", "direction"}, err)) { drop(); return false; }
+        } else if (!runner_->st_w.setup(c, {"direction"}, err)) { drop(); return false; }
+        steer_info_ = strata::ink::ink_steer_info(c);
+        for (auto& e : runner_->graph_cache) if (e.exec) cudaGraphExecDestroy(e.exec);
+        runner_->graph_cache.clear();
+        for (auto& e : runner_->prefix_core_graph_cache) if (e.exec) cudaGraphExecDestroy(e.exec);
+        runner_->prefix_core_graph_cache.clear();
+        std::fprintf(stderr, "[inkling] steer on (%s): x <- x + alpha %s v at the %s; generic prefill only\n", steer_info_.c_str(), c.rel ? "|x|" : "",
+                     c.at_read ? "attention Q/K/V inputs and MoE input (after any read projection)" : "residual write sites (after any write projection)");
+        return true;
+    }
+    std::string steer_info() const override { return (initialized_ && runner_ && (runner_->steer_read_any() || runner_->st_w.on)) ? steer_info_ : "off"; }
     std::string ablate_info() const override { return (initialized_ && runner_ && runner_->abl_any()) ? abl_info_ : "off"; }
 
     // ---- --dump-hidden (abl-dump; abl/read: points and the last K positions) ----
@@ -2810,6 +2839,7 @@ private:
     };
 
     bool initialized_ = false;
+    std::string steer_info_ = "off";   // the INFO field steer= (set by set_steer)
     std::string abl_info_ = "off";   // the INFO field ablate= (set by set_ablate_args)
     int dump_mask_req_ = 0, dump_K_req_ = 1;   // --dump-points / --dump-last, applied by hidden_dump_enable
     int gpu_id_ = 0;

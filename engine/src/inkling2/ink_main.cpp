@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "ink_ablate.h"
+#include "ink_steer.h"
 #include "ink_backend.h"
 #include "ink_batch.h"
 #include "ink_manifest.h"
@@ -423,6 +424,14 @@ static int cmd_kld_eval(const std::string& model_path, const std::string& ref_pa
 static std::string g_proj_at, g_proj_read, g_proj_read_dir;   // --project-at write|read|both, --project-read FILE[:SCALE], --project-read-dir single:V|per-visit|multi:A,B,C
 static std::string g_dump_points;                              // --dump-points LIST (empty = post_moe only)
 static int g_dump_last = 1;                                    // --dump-last K
+// abl/steer: --steer FILE[:ALPHA] --steer-at read|write --steer-dir single:V|per-visit --steer-points LIST --steer-norm rel|abs
+static std::string g_steer, g_steer_at, g_steer_dir, g_steer_points, g_steer_norm;
+static bool steer_requested() { return !g_steer.empty() || !g_steer_at.empty() || !g_steer_dir.empty() || !g_steer_points.empty() || !g_steer_norm.empty(); }
+static bool steer_apply(InkBackend& backend, std::string& err) {
+    if (g_steer.empty()) { err = "--steer-at / --steer-dir / --steer-points / --steer-norm need --steer FILE:ALPHA"; return false; }
+    if (!backend.set_steer(g_steer, g_steer_at, g_steer_dir, g_steer_points, g_steer_norm, err)) { if (err.empty()) err = "--steer failed"; return false; }
+    return true;
+}
 // true when any projection flag was given
 static bool ablate_requested(const std::string& project_spec, const std::string& project_dir) {
     return !project_spec.empty() || !project_dir.empty() || !g_proj_at.empty() || !g_proj_read.empty() || !g_proj_read_dir.empty();
@@ -450,6 +459,7 @@ static int cmd_dump_ref(const std::string& model_path, const std::string& out_pa
     if (ablate_requested(project_spec, project_dir)) {   // --project: the reference logits of the projected run
         if (!ablate_apply(*backend, project_spec, project_dir, err)) { fprintf(stderr, "init: %s\n", err.c_str()); return 2; }
     }
+    if (steer_requested() && !steer_apply(*backend, err)) { fprintf(stderr, "init: %s\n", err.c_str()); return 2; }
     std::vector<int32_t> ids;
     if (!prompt_ids_str.empty()) {
         if (!parse_id_list(prompt_ids_str, ids, err)) { fprintf(stderr, "%s\n", err.c_str()); return 2; }
@@ -573,6 +583,10 @@ static int cmd_dump_hidden(const std::string& model_path, const std::string& out
         const std::string rj = at == "write" ? std::string("null") : desc(g_proj_read.empty() ? project_spec : g_proj_read, g_proj_read_dir.empty() ? project_dir : g_proj_read_dir);
         if (wj.empty() || rj.empty()) { fprintf(stderr, "--project: bad file or direction spec\n"); return 2; }
         projection_json = (at == "write") ? wj : "{\"at\":\"" + at + "\",\"write\":" + wj + ",\"read\":" + rj + "}";
+    }
+    if (steer_requested()) {   // --steer: applied after the projection; the sidecar records the flags
+        if (!steer_apply(*backend, err)) { fprintf(stderr, "init: %s\n", err.c_str()); return 2; }
+        projection_json = "{\"projection\":" + projection_json + ",\"steer\":\"" + dump_json_escape(backend->steer_info()) + "\",\"steer_file\":\"" + dump_json_escape(g_steer) + "\",\"steer_dir\":\"" + dump_json_escape(g_steer_dir) + "\"}";
     }
     // --dump-points / --dump-last
     const int K = g_dump_last;
@@ -1198,6 +1212,16 @@ int main(int argc, char** argv) {
             g_proj_read = next();
         } else if (a == "--project-read-dir") {
             g_proj_read_dir = next();
+        } else if (a == "--steer") {
+            g_steer = next();
+        } else if (a == "--steer-at") {
+            g_steer_at = next();
+        } else if (a == "--steer-dir") {
+            g_steer_dir = next();
+        } else if (a == "--steer-points") {
+            g_steer_points = next();
+        } else if (a == "--steer-norm") {
+            g_steer_norm = next();
         } else if (a == "--dump-points") {
             g_dump_points = next();
         } else if (a == "--dump-last") {
@@ -1340,6 +1364,8 @@ int main(int argc, char** argv) {
                    "                          per-visit: visit v uses direction.v (a missing one is skipped; the embedding uses direction.0); single:V: direction.V everywhere.\n"
                    "                          Start-time only. Refused with the SM120 / 5060 Ti fast set (use STRATA_INK_SM120=0) and with multi-GPU; prefill is the generic one. STRATA_INK_ABLATE_STAT=1 prints mean |h.v| per site at exit.\n"
                    "                          --project-dir multi:A,B,C removes the span of direction.A, .B, .C (orthonormalised, applied one after the other) at every visit and the embedding.\n"
+                   "  --steer FILE:ALPHA --steer-dir single:V|per-visit [--steer-at read|write] [--steer-points attn_in,kv_in,moe_in] [--steer-norm rel|abs]   CUDA only: activation addition,\n"
+                   "                          x <- x + ALPHA |x| v (rel, default; ALPHA ~ the cosine shift) or x + ALPHA v (abs), at the read points (default) or the write sites, after any --project.\n"
                    "  --project-at write|read|both   (default write) read = project the sublayer inputs (attention Q, K, V; MoE) right before they are consumed; --project-read FILE[:SCALE] and\n"
                    "                          --project-read-dir single:V|per-visit|multi:A,B,C give the read directions (default: the --project file and dir; attn_in.<v>, kv_in.<v>, moe_in.<v> tensors override direction.<v>).\n"
                    "  --dump-hidden OUT.npy --prompt-ids @FILE [--dump-points post_moe,attn_in,kv_in,v_in,moe_in,post_attn] [--dump-last K]   one OUT.<point>.npy per point (post_moe = OUT.npy); K = last K prompt positions ([n,K,48,2304])\n"
@@ -1437,10 +1463,10 @@ int main(int argc, char** argv) {
         fprintf(stderr, "--dump-points / --dump-last only work with --dump-hidden\n");
         return 2;
     }
-    if (ablate_requested(project_spec, project_dir) &&
+    if ((ablate_requested(project_spec, project_dir) || steer_requested()) &&
         (mode_info || mode_export || mode_selfcheck || mode_bench || !tkl_calib.empty() || !tgen_in.empty() || !tkl_corpus.empty() || !kld_ref.empty())) {
         // --project works with --serve, the direct generation mode, --dump-ref and --dump-hidden only: never silently ignored
-        fprintf(stderr, "--project is not supported with this command (use --serve, a plain run with --gen, --dump-ref or --dump-hidden)\n");
+        fprintf(stderr, "--project / --steer is not supported with this command (use --serve, a plain run with --gen, --dump-ref or --dump-hidden)\n");
         return 2;
     }
     if (mode_info) return cmd_info(info_file, cfg.vision_path, cfg.bopts.dspark_path);
@@ -1508,6 +1534,15 @@ int main(int argc, char** argv) {
         if (!perr.empty()) {
             if (mode_serve) proto("ERR init: %s", perr.c_str());
             else fprintf(stderr, "init: %s\n", perr.c_str());
+            return 2;
+        }
+    }
+    if (steer_requested()) {
+        std::string serr;
+        if (!steer_apply(*backend, serr) && serr.empty()) serr = "--steer failed";
+        if (!serr.empty()) {
+            if (mode_serve) proto("ERR init: %s", serr.c_str());
+            else fprintf(stderr, "init: %s\n", serr.c_str());
             return 2;
         }
     }

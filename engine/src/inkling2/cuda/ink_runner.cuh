@@ -5,6 +5,7 @@
 #pragma once
 
 #include "ink_ablate.cuh"      // opt-in --project (residual projection); off = no code runs
+#include "ink_steer.cuh"       // opt-in --steer (activation addition); off = no code runs
 #include "ink_attn.cuh"
 #include "ink_attn_shared.cuh"   // opt-in STRATA_INK_VERIFY_SHARED_KV: one KV read per verify step
 #include "ink_attn_tc.cuh"       // fast-only STRATA_INK_SM120_TC_ATTN: tensor-core split-K decode attention of the global visits
@@ -2659,7 +2660,9 @@ struct InkCudaRunner {
     std::vector<GraphEntry> graph_cache;
     std::vector<GraphEntry> prefix_core_graph_cache;
     InkAblateDev rd_attn, rd_kv, rd_moe;   // --project-at read|both: the read-side projection of the attention Q input, the K and V inputs and the MoE input (all on or all off)
-    bool abl_any() const { return abl.on || rd_attn.on; }   // any projection: the generic chronological prefill only
+    InkSteerDev st_attn, st_kv, st_moe, st_w;   // --steer: read points (Q input, K/V inputs, MoE input) or the write sites; on only when selected
+    bool steer_read_any() const { return st_attn.on || st_kv.on || st_moe.on; }
+    bool abl_any() const { return abl.on || rd_attn.on || steer_read_any() || st_w.on; }   // any projection: the generic chronological prefill only
     // --dump-hidden: copy the part of the chunk (M rows of src, the first at absolute position dump_p0) that lies in the last dump_K prompt positions to base[visit][slot]
     void dump_rows(float* base, int visit, const float* src, int M) {
         if (!base) return;
@@ -4666,6 +4669,13 @@ struct InkCudaRunner {
             if (in_v != in_q && in_v != in_k) rd_kv.apply_input(st, const_cast<float*>(in_v), M, visit);
             has_pre_amax = false; qkv_h2_ready = false; x_h2_ready = false;
         }
+        if (st_attn.on || st_kv.on) {
+            // --steer at read: after the projection (when both are on), same buffers and same pre-quantised-copy handling
+            st_attn.apply_input(st, const_cast<float*>(in_q), M, visit);
+            if (in_k != in_q) st_kv.apply_input(st, const_cast<float*>(in_k), M, visit);
+            if (in_v != in_q && in_v != in_k) st_kv.apply_input(st, const_cast<float*>(in_v), M, visit);
+            has_pre_amax = false; qkv_h2_ready = false; x_h2_ready = false;
+        }
         if (dump_dev) {
             dump_rows(dump_pt[0], visit, in_q, M);
             dump_rows(dump_pt[1], visit, in_k, M);
@@ -5433,6 +5443,7 @@ struct InkCudaRunner {
             run_sconv_uniform(d_wo_raw, m.d_sconv_attn[ip], nullptr, d_cur, kInkHidden, 2 * kInkKVDim, 0, !is_blk_bnd);
         }
         abl.apply(st, d_cur, M, visit, 0);   // --project: after the complete attention write (both variants above)
+        st_w.apply_site(st, d_cur, M, visit, 0);   // --steer at write: after the projection
         if (dump_dev) dump_rows(dump_pt[4], visit, d_cur, M);   // --dump-hidden post_attn: after the attention write (and its write projection)
 
         dbg_hash(visit * 4 + 0, d_cur, M, kInkHidden);
@@ -5530,6 +5541,7 @@ struct InkCudaRunner {
         prof_mark_end(0); prof_mark_start();
         dbg_hash(visit * 4 + 1, moe_in_ptr, M, kInkHidden);
         if (rd_moe.on) rd_moe.apply_input(st, moe_in_ptr, M, visit);   // --project-at read|both: the MoE / router input, right before they read it
+        if (st_moe.on) st_moe.apply_input(st, moe_in_ptr, M, visit);   // --steer at read: after the projection
         if (dump_dev) dump_rows(dump_pt[3], visit, moe_in_ptr, M);
         abl.probe(st, moe_in_ptr, M, visit, 1);   // --project stats only: MoE input along v
 
@@ -5688,6 +5700,7 @@ struct InkCudaRunner {
             }
         }
         abl.apply(st, d_cur, M, visit, 1);   // --project: after the complete MoE write (every branch above)
+        st_w.apply_site(st, d_cur, M, visit, 1);
         prof_mark_end(2);
         dbg_hash(visit * 4 + 3, cur_moe_ws->r_logits, M, kInkExperts);
         dbg_hash(visit * 4 + 2, d_cur, M, kInkHidden);
@@ -5703,6 +5716,7 @@ struct InkCudaRunner {
             (const float*)m.trunk_ptr("model.llm.embed_norm.weight"),
             d_tok_ids, has_img_step ? d_is_img : nullptr, has_img_step ? d_img_emb : nullptr, d_cur, M, kInkHidden);
         abl.apply(st, d_cur, M, 0, -1);   // --project: after the embedding
+        st_w.apply_site(st, d_cur, M, 0, -1);   // --steer at write
 
         const float* block_ptrs[8] = {};
         int n_blocks = 0;
@@ -5859,6 +5873,7 @@ struct InkCudaRunner {
             (const float*)m.trunk_ptr("model.llm.embed_norm.weight"),
             d_tok_ids, has_img_step ? d_is_img : nullptr, has_img_step ? d_img_emb : nullptr, d_cur, M, kInkHidden);
         abl.apply(st, d_cur, M, 0, -1);   // --project: after the embedding
+        st_w.apply_site(st, d_cur, M, 0, -1);   // --steer at write
 
         const float* block_ptrs[8] = {};
         int n_blocks = 0;
