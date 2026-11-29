@@ -340,10 +340,30 @@ public:
 
     // ---- --project (ink_ablate.h): start-time only; refuses what the hooks in run_visit do not cover ----
     bool set_ablate(const std::string& file_scale, const std::string& dir, std::string& err) override {
+        return set_ablate_args(file_scale, dir, "write", std::string(), std::string(), err);
+    }
+    // at = write (default): the projection of d_cur after the embedding / attention / MoE writes. read: the projection of the sublayer inputs (attention Q, K, V; MoE) right before they are consumed, with the
+    // directions of --project-read (default: the --project file). both: the two together. See ink_ablate.h.
+    bool set_ablate_args(const std::string& file_scale, const std::string& dir, const std::string& at_in, const std::string& read_file_scale,
+                         const std::string& read_dir, std::string& err) override {
         if (!initialized_ || !runner_) { err = "CUDA backend not initialized"; return false; }
-        strata::ink::InkAblateCfg c;
-        if (!strata::ink::ink_ablate_parse_file_scale(file_scale, c.file, c.scale, err)) return false;
-        if (!strata::ink::ink_ablate_parse_dir(dir, c, err)) return false;
+        const std::string at = at_in.empty() ? std::string("write") : at_in;
+        if (at != "write" && at != "read" && at != "both") { err = "--project-at must be write, read or both (got '" + at + "')"; return false; }
+        const bool do_w = (at == "write" || at == "both"), do_r = (at == "read" || at == "both");
+        if (!do_r && (!read_file_scale.empty() || !read_dir.empty())) { err = "--project-read / --project-read-dir need --project-at read or both"; return false; }
+        if (do_w && (file_scale.empty() || dir.empty())) { err = "--project and --project-dir go together (and --project-at write|both needs them)"; return false; }
+        if (do_r && file_scale.empty() && read_file_scale.empty()) { err = "--project-at read|both needs --project FILE or --project-read FILE"; return false; }
+        if (do_r && dir.empty() && read_dir.empty()) { err = "--project-at read|both needs --project-dir or --project-read-dir"; return false; }
+        strata::ink::InkAblateCfg wc, rc;
+        if (do_w) {
+            if (!strata::ink::ink_ablate_parse_file_scale(file_scale, wc.file, wc.scale, err)) return false;
+            if (!strata::ink::ink_ablate_parse_dir(dir, wc, err)) return false;
+        }
+        if (do_r) {
+            if (!strata::ink::ink_ablate_parse_file_scale(read_file_scale.empty() ? file_scale : read_file_scale, rc.file, rc.scale, err)) return false;
+            if (!strata::ink::ink_ablate_parse_dir(read_dir.empty() ? dir : read_dir, rc, err)) return false;
+            rc.allow_empty = true;   // a read point the file has no direction for is simply not projected
+        }
         const int dev = model_.primary_gpu;
         const auto& s120 = strata::ink::sm120_cfg(dev);
         if (s120.any || strata::ink::ink_rtx5060ti_cfg(dev).enabled) {
@@ -351,37 +371,95 @@ public:
             return false;
         }
         if (model_.ls_active || model_.ep2_active) { err = "--project does not work with a multi-GPU layer split or EP2"; return false; }
-        c.on = true;
         cudaStreamSynchronize(runner_->st);
-        if (!runner_->abl.setup(c, err)) return false;
+        if (do_w) {
+            wc.on = true;
+            if (!runner_->abl.setup(wc, err)) return false;
+        }
+        if (do_r) {
+            // the read file may carry attn_in.<v>, kv_in.<v>, moe_in.<v> next to direction.<v>; kv_in falls back to attn_in, then direction
+            rc.prefixes = {"attn_in", "direction"};
+            rc.on = true;
+            if (!runner_->rd_attn.setup(rc, err)) { runner_->abl.release(); return false; }
+            rc.prefixes = {"kv_in", "attn_in", "direction"};
+            if (!runner_->rd_kv.setup(rc, err)) { runner_->abl.release(); runner_->rd_attn.release(); return false; }
+            rc.prefixes = {"moe_in", "direction"};
+            if (!runner_->rd_moe.setup(rc, err)) { runner_->abl.release(); runner_->rd_attn.release(); runner_->rd_kv.release(); return false; }
+        }
+        abl_info_ = do_w && !do_r ? strata::ink::ink_ablate_info(wc)
+                  : !do_w         ? "read:" + strata::ink::ink_ablate_info(rc)
+                                  : "both:" + strata::ink::ink_ablate_info(wc) + "/" + strata::ink::ink_ablate_info(rc);
         // the CUDA graphs captured so far do not have the projection: drop them so the next step captures it
         for (auto& e : runner_->graph_cache) if (e.exec) cudaGraphExecDestroy(e.exec);
         runner_->graph_cache.clear();
         for (auto& e : runner_->prefix_core_graph_cache) if (e.exec) cudaGraphExecDestroy(e.exec);
         runner_->prefix_core_graph_cache.clear();
-        std::fprintf(stderr, "[inkling] projection on (%s, %zu direction rows, digest %016llx): h <- h - scale (h.v) v after the embedding and after every attention and MoE write; generic prefill only\n",
-                     strata::ink::ink_ablate_info(c).c_str(), (size_t) runner_->abl.host.rows, (unsigned long long) runner_->abl.host.digest);
+        if (do_w)
+            std::fprintf(stderr, "[inkling] projection on (%s, %zu direction rows, digest %016llx): h <- h - scale (h.v) v after the embedding and after every attention and MoE write; generic prefill only\n",
+                         strata::ink::ink_ablate_info(wc).c_str(), (size_t) runner_->abl.host.rows, (unsigned long long) runner_->abl.host.digest);
+        if (do_r)
+            std::fprintf(stderr, "[inkling] read projection on (%s, attn digest %016llx, kv %016llx, moe %016llx): x <- x - scale (x.v) v on the attention Q/K/V inputs and the MoE input right before they are consumed; generic prefill only\n",
+                         strata::ink::ink_ablate_info(rc).c_str(), (unsigned long long) runner_->rd_attn.host.digest, (unsigned long long) runner_->rd_kv.host.digest,
+                         (unsigned long long) runner_->rd_moe.host.digest);
         return true;
     }
-    std::string ablate_info() const override { return (initialized_ && runner_ && runner_->abl.on) ? strata::ink::ink_ablate_info(runner_->abl.cfg) : "off"; }
+    std::string ablate_info() const override { return (initialized_ && runner_ && runner_->abl_any()) ? abl_info_ : "off"; }
 
-    // ---- --dump-hidden (abl-dump) ----
+    // ---- --dump-hidden (abl-dump; abl/read: points and the last K positions) ----
+    bool hidden_dump_points(int mask, int K, std::string& err) override {
+        if (!initialized_ || !runner_) { err = "CUDA backend not initialized"; return false; }
+        if (mask < 0 || mask >= 32) { err = "bad dump point mask"; return false; }
+        if (K < 1 || K > runner_->max_batch) { err = "--dump-last K must be 1.." + std::to_string(runner_->max_batch) + " (the batch width)"; return false; }
+        dump_mask_req_ = mask;
+        dump_K_req_ = K;
+        return true;
+    }
+    bool hidden_dump_total(int N) override {
+        if (!initialized_ || !runner_) return false;
+        runner_->dump_N = N;
+        return true;
+    }
     bool hidden_dump_enable(bool on, std::string& err) override {
         if (!initialized_ || !runner_) { err = "CUDA backend not initialized"; return false; }
         if (!on) {
             cudaStreamSynchronize(runner_->st);
             if (runner_->dump_dev) { cudaFree(runner_->dump_dev); runner_->dump_dev = nullptr; }
+            for (auto& q : runner_->dump_pt) if (q) { cudaFree(q); q = nullptr; }
+            runner_->dump_N = 0;
             return true;
         }
         if (model_.ls_active || model_.ep2_active) { err = "--dump-hidden does not work with a multi-GPU layer split or EP2"; return false; }
         if (runner_->dump_dev) return true;
+        const size_t D = strata::ink::kInkHidden, K = (size_t) dump_K_req_;
         void* p = nullptr;
-        if (cudaMalloc(&p, (size_t)49 * strata::ink::kInkHidden * sizeof(float)) != cudaSuccess) { (void)cudaGetLastError(); err = "no memory for the hidden-state dump"; return false; }
-        cudaMemset(p, 0, (size_t)49 * strata::ink::kInkHidden * sizeof(float));
+        if (cudaMalloc(&p, (size_t)49 * K * D * sizeof(float)) != cudaSuccess) { (void)cudaGetLastError(); err = "no memory for the hidden-state dump"; return false; }
+        cudaMemset(p, 0, (size_t)49 * K * D * sizeof(float));
         runner_->dump_dev = static_cast<float*>(p);
+        runner_->dump_K = dump_K_req_;
+        for (int i = 0; i < 5; ++i) {
+            if (!(dump_mask_req_ & (1 << i))) continue;
+            void* q = nullptr;
+            if (cudaMalloc(&q, (size_t)48 * K * D * sizeof(float)) != cudaSuccess) { (void)cudaGetLastError(); err = "no memory for the hidden-state dump points"; return false; }
+            cudaMemset(q, 0, (size_t)48 * K * D * sizeof(float));
+            runner_->dump_pt[i] = static_cast<float*>(q);
+        }
         // drop CUDA graphs captured earlier: forward_seq does not take the graph path while the dump is on, but keep the cache clean
         for (auto& e : runner_->graph_cache) if (e.exec) cudaGraphExecDestroy(e.exec);
         runner_->graph_cache.clear();
+        return true;
+    }
+    bool hidden_dump_read_point(int pt, float* out, size_t n, std::string& err) override {
+        if (!initialized_ || !runner_ || !runner_->dump_dev) { err = "hidden-state dump is not enabled"; return false; }
+        const size_t D = strata::ink::kInkHidden, K = (size_t) runner_->dump_K;
+        const float* src = nullptr;
+        size_t want = 48 * K * D;
+        if (pt == -1) { src = runner_->dump_dev + 48 * K * D; want = K * D; }
+        else if (pt == 0) src = runner_->dump_dev;
+        else if (pt >= 1 && pt <= 5) src = runner_->dump_pt[pt - 1];
+        if (!src) { err = "that dump point was not requested"; return false; }
+        if (n != want) { err = "dump buffer size mismatch"; return false; }
+        INK_CK(cudaStreamSynchronize(runner_->st));
+        if (cudaMemcpy(out, src, want * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) { err = "copy of the hidden-state dump failed"; return false; }
         return true;
     }
     bool hidden_dump_read(float* visits48, float* embed, std::string& err) override {
@@ -2702,7 +2780,7 @@ private:
     }
 
     void cleanup() {
-        if (runner_ && runner_->abl.on) runner_->abl.print_stats();
+        if (runner_ && runner_->abl.on) runner_->abl.print_stats();   // (read-side projection has no statistics: use --dump-points)
         if (bspec_)  { bspec_->free_all(); bspec_.reset(); }
         if (vit_) { vit_->release(); vit_.reset(); }
         if (dspark_) { dspark_->free_all(); dspark_.reset(); }
@@ -2732,6 +2810,8 @@ private:
     };
 
     bool initialized_ = false;
+    std::string abl_info_ = "off";   // the INFO field ablate= (set by set_ablate_args)
+    int dump_mask_req_ = 0, dump_K_req_ = 1;   // --dump-points / --dump-last, applied by hidden_dump_enable
     int gpu_id_ = 0;
     int max_slots_ = 1;
     int eff_max_ctx_ = 4096;

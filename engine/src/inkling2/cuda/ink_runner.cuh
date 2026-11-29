@@ -2529,6 +2529,13 @@ struct InkCudaRunner {
         }
     }
     float *d_taps[4] = {};            // [max_batch, 2304] taps at visits [5, 23, 41, 48]
+    // --dump-hidden extras (abl/read): dump_dev is [49][dump_K][2304] (rows 0..47 = post_moe of visit v, row 48 = the embedding output); dump_pt[i] = [48][dump_K][2304] for
+    // the read / attention points i = 0 attn_in (Q input), 1 k_in, 2 v_in, 3 moe_in, 4 post_attn (nullptr = not requested). The K slots hold the LAST dump_K prompt positions
+    // (N - K .. N - 1, N = dump_N = the prompt length; dump_N == 0: the last K rows of the chunk). dump_p0 = the absolute position of row 0 of the chunk being run.
+    float* dump_pt[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    int dump_K = 1;
+    int dump_N = 0;
+    int dump_p0 = 0;
     float* dump_dev = nullptr;        // --dump-hidden: [49, 2304] device buffer (rows 0..47 = d_cur after the MoE write of each visit, row 48 = the embedding output), last row of the batch; nullptr = off (no work)
     float *d_taps_compact[4] = {};    // [tree_cap, 2304] compacted accepted-path taps for DSpark
     float *d_ctrl_cat = nullptr, *d_ctrl_gate = nullptr, *d_ctrl_gain = nullptr, *d_ctrl_forget = nullptr;
@@ -2651,6 +2658,19 @@ struct InkCudaRunner {
     };
     std::vector<GraphEntry> graph_cache;
     std::vector<GraphEntry> prefix_core_graph_cache;
+    InkAblateDev rd_attn, rd_kv, rd_moe;   // --project-at read|both: the read-side projection of the attention Q input, the K and V inputs and the MoE input (all on or all off)
+    bool abl_any() const { return abl.on || rd_attn.on; }   // any projection: the generic chronological prefill only
+    // --dump-hidden: copy the part of the chunk (M rows of src, the first at absolute position dump_p0) that lies in the last dump_K prompt positions to base[visit][slot]
+    void dump_rows(float* base, int visit, const float* src, int M) {
+        if (!base) return;
+        const int K = dump_K;
+        const int N = dump_N > 0 ? dump_N : dump_p0 + M;
+        const int lo = std::max(0, N - K - dump_p0), hi = std::min(M, N - dump_p0);
+        if (hi <= lo) return;
+        const int slot = dump_p0 + lo - (N - K);
+        INK_CK(cudaMemcpyAsync(base + ((size_t)visit * K + slot) * kInkHidden, src + (size_t)lo * kInkHidden,
+                               (size_t)(hi - lo) * kInkHidden * 4, cudaMemcpyDeviceToDevice, st));
+    }
     InkAblateDev abl;   // --project: the directions on the device (allocated once); abl.on = false by default
     // Every captured decode graph holds the K/V descriptor pointers and the lane it was captured with: when the K/V layout changes (elastic tier-1 growth, a new device cap)
     // or the cold-expert lane flips, ALL of them go, the 5060 Ti prefix+core graphs included. (Dropping only graph_cache left stale prefix+core graphs that read the freed
@@ -4638,6 +4658,19 @@ struct InkCudaRunner {
 
         // 3. Fused Q, K, V, R, Gate_Attn, Sinks projections (+ Dynamic K/V ShortConv tap projections)
         prof_mark_end(0); prof_mark_start();
+        if (rd_attn.on) {
+            // --project-at read|both: the attention inputs, right before the Q/K/V projections read them. The pre-quantised copies the fused kernels made of them
+            // (amax, half2) are dropped so that the consumers quantise the projected values themselves (same operation, so scale 0 gives the same bits).
+            rd_attn.apply_input(st, const_cast<float*>(in_q), M, visit);
+            if (in_k != in_q) rd_kv.apply_input(st, const_cast<float*>(in_k), M, visit);
+            if (in_v != in_q && in_v != in_k) rd_kv.apply_input(st, const_cast<float*>(in_v), M, visit);
+            has_pre_amax = false; qkv_h2_ready = false; x_h2_ready = false;
+        }
+        if (dump_dev) {
+            dump_rows(dump_pt[0], visit, in_q, M);
+            dump_rows(dump_pt[1], visit, in_k, M);
+            dump_rows(dump_pt[2], visit, in_v, M);
+        }
         abl.probe(st, in_q, M, visit, 0);   // --project stats only (STRATA_INK_ABLATE_STAT=1): attention input along v
         const bool share_qkv = (in_q == in_k && in_q == in_v);
         // Q8_0 dense matrices: one fused launch (one activation quantization) at any batch size, prefill chunks included
@@ -5400,6 +5433,7 @@ struct InkCudaRunner {
             run_sconv_uniform(d_wo_raw, m.d_sconv_attn[ip], nullptr, d_cur, kInkHidden, 2 * kInkKVDim, 0, !is_blk_bnd);
         }
         abl.apply(st, d_cur, M, visit, 0);   // --project: after the complete attention write (both variants above)
+        if (dump_dev) dump_rows(dump_pt[4], visit, d_cur, M);   // --dump-hidden post_attn: after the attention write (and its write projection)
 
         dbg_hash(visit * 4 + 0, d_cur, M, kInkHidden);
         if (visit == dbg_tap_visit) { dbg_hash(193, d_q, M, kInkHeads * kInkHeadDim); dbg_hash(194, d_k, M, kInkKVDim); dbg_hash(195, d_v, M, kInkKVDim); dbg_hash(196, d_attn_out, M, kInkHeads * kInkHeadDim); dbg_hash(198, d_sinks, M, kInkHeads); }
@@ -5495,6 +5529,8 @@ struct InkCudaRunner {
         }
         prof_mark_end(0); prof_mark_start();
         dbg_hash(visit * 4 + 1, moe_in_ptr, M, kInkHidden);
+        if (rd_moe.on) rd_moe.apply_input(st, moe_in_ptr, M, visit);   // --project-at read|both: the MoE / router input, right before they read it
+        if (dump_dev) dump_rows(dump_pt[3], visit, moe_in_ptr, M);
         abl.probe(st, moe_in_ptr, M, visit, 1);   // --project stats only: MoE input along v
 
         if (lm_stop_at_router) {
@@ -5673,10 +5709,10 @@ struct InkCudaRunner {
         int visit = 0;
 
         // --dump-hidden (abl-dump): copy the last row of d_cur to dump_dev[row]; row v (0..47) = after the MoE write of visit v, row 48 = the embedding output. No-op when dump_dev is null.
+        dump_p0 = (mode == 0) ? tree_p0 : 0;   // mode 0 = single-slot sequential (the dump's prefill); tree_p0 is the absolute position of its first row
         auto maybe_dump = [&](int row) {
             if (!dump_dev) return;
-            INK_CK(cudaMemcpyAsync(dump_dev + (size_t)row * kInkHidden, d_cur + (size_t)(M - 1) * kInkHidden,
-                                   (size_t)kInkHidden * 4, cudaMemcpyDeviceToDevice, st));
+            dump_rows(dump_dev, row, d_cur, M);
         };
         maybe_dump(48);
 
@@ -5695,7 +5731,7 @@ struct InkCudaRunner {
             }
         };
 
-        const bool pf_bf16_res = (!abl.on && mode == 0 && M >= 1024 && fp8_eng.cache_ready && fp8_eng.lt_ok &&
+        const bool pf_bf16_res = (!abl_any() && mode == 0 && M >= 1024 && fp8_eng.cache_ready && fp8_eng.lt_ok &&
                                   !m.ls_active && !rtx5090::exact_mode_on() && !dbg_hash_on && !dump_dev &&
                                   (((M + 31) & ~31) <= max_batch) && (((M + 31) & ~31) <= fp8_eng.max_m));
         const size_t blk_bytes = pf_bf16_res ? (n_hid * 2) : (n_hid * 4);
@@ -5806,7 +5842,7 @@ struct InkCudaRunner {
     }
 
     bool can_layer_major_prefill() const noexcept {
-        if (abl.on) return false;   // --project: the generic chronological prefill only
+        if (abl_any()) return false;   // --project: the generic chronological prefill only
         if (!ink_rtx5060ti_cfg(m.primary_gpu).prefill_lm || !sm120::available()) return false;
         if (m.ls_active || m.ep2_active || !m.hybrid.active || m.hybrid.ssd_only || m.hybrid.tier_on) return false;
         if (max_passes_override != 0 || m.n_host_experts == 0) return false;
@@ -5921,7 +5957,7 @@ struct InkCudaRunner {
     }
 
     bool can_allvram_macro_prefill() const noexcept {
-        if (abl.on) return false;   // --project: the generic chronological prefill only
+        if (abl_any()) return false;   // --project: the generic chronological prefill only
         if (!ink_rtx5060ti_cfg(m.primary_gpu).prefill_lm || !sm120::available()) return false;
         if (!m.all_sf4_vram || m.ls_active || m.ep2_active || max_passes_override != 0 || m.n_host_experts != 0) return false;
         return (d_pf_slab != nullptr && d_pf_slab_bytes >= (72ull << 20));

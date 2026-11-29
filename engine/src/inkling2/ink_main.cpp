@@ -419,6 +419,22 @@ static int cmd_kld_eval(const std::string& model_path, const std::string& ref_pa
     return 0;
 }
 
+// abl/read: the extra projection / dump flags (set by the argument parser; defaults = the old behaviour)
+static std::string g_proj_at, g_proj_read, g_proj_read_dir;   // --project-at write|read|both, --project-read FILE[:SCALE], --project-read-dir single:V|per-visit|multi:A,B,C
+static std::string g_dump_points;                              // --dump-points LIST (empty = post_moe only)
+static int g_dump_last = 1;                                    // --dump-last K
+// true when any projection flag was given
+static bool ablate_requested(const std::string& project_spec, const std::string& project_dir) {
+    return !project_spec.empty() || !project_dir.empty() || !g_proj_at.empty() || !g_proj_read.empty() || !g_proj_read_dir.empty();
+}
+// applies the projection flags to a started backend; an error text on any problem (never a silent run without it)
+static bool ablate_apply(InkBackend& backend, const std::string& project_spec, const std::string& project_dir, std::string& err) {
+    const bool wr = g_proj_at.empty() || g_proj_at == "write" || g_proj_at == "both";
+    if (wr && (project_spec.empty() || project_dir.empty())) { err = "--project and --project-dir go together"; return false; }
+    if (!backend.set_ablate_args(project_spec, project_dir, g_proj_at, g_proj_read, g_proj_read_dir, err)) { if (err.empty()) err = "--project failed"; return false; }
+    return true;
+}
+
 // Dump teacher-forced FP32 reference logits for --kld-eval parity checks across formats & backends
 static int cmd_dump_ref(const std::string& model_path, const std::string& out_path,
                         const std::string& prompt_ids_str, const BackendOpts& bopts, bool force_cpu,
@@ -431,9 +447,8 @@ static int cmd_dump_ref(const std::string& model_path, const std::string& out_pa
         fprintf(stderr, "init: %s\n", err.c_str());
         return 1;
     }
-    if (!project_spec.empty() || !project_dir.empty()) {   // --project: the reference logits of the projected run
-        if (project_spec.empty() || project_dir.empty()) { fprintf(stderr, "--project and --project-dir go together\n"); return 2; }
-        if (!backend->set_ablate(project_spec, project_dir, err)) { fprintf(stderr, "init: %s\n", err.empty() ? "--project failed" : err.c_str()); return 2; }
+    if (ablate_requested(project_spec, project_dir)) {   // --project: the reference logits of the projected run
+        if (!ablate_apply(*backend, project_spec, project_dir, err)) { fprintf(stderr, "init: %s\n", err.c_str()); return 2; }
     }
     std::vector<int32_t> ids;
     if (!prompt_ids_str.empty()) {
@@ -543,43 +558,107 @@ static int cmd_dump_hidden(const std::string& model_path, const std::string& out
         fprintf(stderr, "init: %s\n", err.c_str());
         return 1;
     }
-    // --project: the dump then shows the projected run (h.v ~ 0 after every MoE write); the sidecar says which projection
+    // --project: the dump then shows the projected run (h.v ~ 0 after every MoE write; with --project-at read|both x.v ~ 0 at the read points); the sidecar says which projection
     std::string projection_json = "\"off\"";
-    if (!project_spec.empty() || !project_dir.empty()) {
-        if (project_spec.empty() || project_dir.empty()) { fprintf(stderr, "--project and --project-dir go together\n"); return 2; }
-        if (!backend->set_ablate(project_spec, project_dir, err)) { fprintf(stderr, "init: %s\n", err.empty() ? "--project failed" : err.c_str()); return 2; }
-        strata::ink::InkAblateCfg pc; std::string pf; float ps = 1.0f; std::string perr;
-        if (!strata::ink::ink_ablate_parse_file_scale(project_spec, pf, ps, perr) || !strata::ink::ink_ablate_parse_dir(project_dir, pc, perr)) { fprintf(stderr, "%s\n", perr.c_str()); return 2; }
-        char sb[64]; snprintf(sb, sizeof sb, "%.9g", (double)ps);
-        projection_json = "{\"file\":\"" + dump_json_escape(pf) + "\",\"scale\":" + sb + ",\"dir\":\"" + dump_json_escape(project_dir) + "\"}";
+    if (ablate_requested(project_spec, project_dir)) {
+        if (!ablate_apply(*backend, project_spec, project_dir, err)) { fprintf(stderr, "init: %s\n", err.c_str()); return 2; }
+        auto desc = [&](const std::string& spec, const std::string& dirs) -> std::string {
+            strata::ink::InkAblateCfg pc; std::string pf; float ps = 1.0f; std::string perr;
+            if (!strata::ink::ink_ablate_parse_file_scale(spec, pf, ps, perr) || !strata::ink::ink_ablate_parse_dir(dirs, pc, perr)) return std::string();
+            char sb[64]; snprintf(sb, sizeof sb, "%.9g", (double)ps);
+            return "{\"file\":\"" + dump_json_escape(pf) + "\",\"scale\":" + sb + ",\"dir\":\"" + dump_json_escape(dirs) + "\"}";
+        };
+        const std::string at = g_proj_at.empty() ? std::string("write") : g_proj_at;
+        const std::string wj = at == "read" ? std::string("null") : desc(project_spec, project_dir);
+        const std::string rj = at == "write" ? std::string("null") : desc(g_proj_read.empty() ? project_spec : g_proj_read, g_proj_read_dir.empty() ? project_dir : g_proj_read_dir);
+        if (wj.empty() || rj.empty()) { fprintf(stderr, "--project: bad file or direction spec\n"); return 2; }
+        projection_json = (at == "write") ? wj : "{\"at\":\"" + at + "\",\"write\":" + wj + ",\"read\":" + rj + "}";
     }
+    // --dump-points / --dump-last
+    const int K = g_dump_last;
+    if (K < 1) { fprintf(stderr, "--dump-last must be 1 or more\n"); return 2; }
+    bool want_post_moe = g_dump_points.empty();
+    int pmask = 0;   // bit 0 attn_in, 1 k_in, 2 v_in, 3 moe_in, 4 post_attn
+    std::vector<std::string> point_names;   // in output order
+    if (!g_dump_points.empty()) {
+        size_t pos = 0;
+        while (pos <= g_dump_points.size()) {
+            size_t comma = g_dump_points.find(',', pos);
+            if (comma == std::string::npos) comma = g_dump_points.size();
+            const std::string t = g_dump_points.substr(pos, comma - pos);
+            pos = comma + 1;
+            if (t == "post_moe") want_post_moe = true;
+            else if (t == "attn_in") pmask |= 1;
+            else if (t == "k_in") pmask |= 2;
+            else if (t == "v_in") pmask |= 4;
+            else if (t == "kv_in") pmask |= 6;
+            else if (t == "moe_in") pmask |= 8;
+            else if (t == "post_attn") pmask |= 16;
+            else { fprintf(stderr, "--dump-points: unknown point '%s' (post_moe, attn_in, kv_in (= k_in + v_in), k_in, v_in, moe_in, post_attn)\n", t.c_str()); return 2; }
+        }
+    }
+    if (want_post_moe) point_names.push_back("post_moe");
+    static const char* kPtName[5] = {"attn_in", "k_in", "v_in", "moe_in", "post_attn"};
+    for (int i = 0; i < 5; ++i) if (pmask & (1 << i)) point_names.push_back(kPtName[i]);
+    for (const auto& pr : prompts) if ((int)pr.size() < K) { fprintf(stderr, "--dump-last %d: a prompt has only %zu tokens\n", K, pr.size()); return 2; }
+    if (!backend->hidden_dump_points(pmask, K, err)) { fprintf(stderr, "dump-hidden: %s\n", err.c_str()); return 2; }
     if (!backend->hidden_dump_enable(true, err)) { fprintf(stderr, "dump-hidden: %s\n", err.c_str()); return 1; }
-    const size_t D = 2304, NV = 48, NP = prompts.size();
+    const size_t D = 2304, NV = 48, NP = prompts.size(), KK = (size_t) K;
     const int32_t V = mf.m.c.vocab_unpadded;
-    std::vector<float> all(NP * NV * D), emb(NP * D), logits(static_cast<size_t>(V));
+    std::vector<std::vector<float>> pts(point_names.size(), std::vector<float>(NP * KK * NV * D));
+    std::vector<float> emb(NP * KK * D), logits(static_cast<size_t>(V)), tmp(KK * NV * D);
     StepBatch batch;
+    auto point_id = [&](const std::string& n) { if (n == "post_moe") return 0; for (int i = 0; i < 5; ++i) if (n == kPtName[i]) return i + 1; return -2; };
     for (size_t pi = 0; pi < NP; ++pi) {
         const auto& ids = prompts[pi];
         backend->reset_slot(0);
+        (void)backend->hidden_dump_total((int)ids.size());
         batch.clear();
         for (size_t i = 0; i < ids.size(); ++i) batch.push(0, (int)i, ids[i], i + 1 == ids.size());
         if (!backend->forward_batch(batch, logits.data(), nullptr, err)) { fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
-        if (!backend->hidden_dump_read(all.data() + pi * NV * D, emb.data() + pi * D, err)) { fprintf(stderr, "dump-hidden: %s\n", err.c_str()); return 1; }
-        for (size_t k = 0; k < NV * D; ++k) if (!std::isfinite(all[pi * NV * D + k])) { fprintf(stderr, "dump-hidden: non-finite value in prompt %zu\n", pi + 1); return 1; }
+        for (size_t q = 0; q < point_names.size(); ++q) {
+            // the device layout is [visit][k][2304]; the file is [k][visit][2304] (for k = 1 the same thing)
+            if (!backend->hidden_dump_read_point(point_id(point_names[q]), tmp.data(), tmp.size(), err)) { fprintf(stderr, "dump-hidden: %s\n", err.c_str()); return 1; }
+            float* dst = pts[q].data() + pi * KK * NV * D;
+            for (size_t v = 0; v < NV; ++v)
+                for (size_t k = 0; k < KK; ++k)
+                    std::memcpy(dst + (k * NV + v) * D, tmp.data() + (v * KK + k) * D, D * sizeof(float));
+            for (size_t k = 0; k < KK * NV * D; ++k) if (!std::isfinite(dst[k])) { fprintf(stderr, "dump-hidden: non-finite value in prompt %zu (%s)\n", pi + 1, point_names[q].c_str()); return 1; }
+        }
+        if (want_post_moe && !backend->hidden_dump_read_point(-1, emb.data() + pi * KK * D, KK * D, err)) { fprintf(stderr, "dump-hidden: %s\n", err.c_str()); return 1; }
         fprintf(stderr, "[dump-hidden] prompt %zu/%zu (%zu tokens)\n", pi + 1, NP, ids.size());
     }
     (void)backend->hidden_dump_enable(false, err);
-    if (!dump_write_npy(out_path, all.data(), {NP, NV, D}, err)) { fprintf(stderr, "dump-hidden: %s\n", err.c_str()); return 1; }
-    std::string embp = out_path;
-    if (embp.size() > 4 && embp.compare(embp.size() - 4, 4, ".npy") == 0) embp.resize(embp.size() - 4);
-    embp += ".embed.npy";
-    if (!dump_write_npy(embp, emb.data(), {NP, D}, err)) { fprintf(stderr, "dump-hidden: %s\n", err.c_str()); return 1; }
+    std::string base = out_path;
+    if (base.size() > 4 && base.compare(base.size() - 4, 4, ".npy") == 0) base.resize(base.size() - 4);
+    std::vector<std::string> files;
+    std::string files_json;
+    for (size_t q = 0; q < point_names.size(); ++q) {
+        const std::string fp = point_names[q] == "post_moe" ? out_path : base + "." + point_names[q] + ".npy";   // post_moe keeps the old name OUT.npy
+        const bool ok = (K == 1) ? dump_write_npy(fp, pts[q].data(), {NP, NV, D}, err) : dump_write_npy(fp, pts[q].data(), {NP, KK, NV, D}, err);
+        if (!ok) { fprintf(stderr, "dump-hidden: %s\n", err.c_str()); return 1; }
+        files.push_back(fp);
+        files_json += std::string(q ? "," : "") + "\"" + point_names[q] + "\":\"" + dump_json_escape(fp) + "\"";
+    }
+    std::string embp = base + ".embed.npy";
+    if (want_post_moe) {
+        const bool ok = (K == 1) ? dump_write_npy(embp, emb.data(), {NP, D}, err) : dump_write_npy(embp, emb.data(), {NP, KK, D}, err);
+        if (!ok) { fprintf(stderr, "dump-hidden: %s\n", err.c_str()); return 1; }
+    }
     FILE* jf = std::fopen((out_path + ".json").c_str(), "wb");
     if (!jf) { fprintf(stderr, "dump-hidden: cannot write %s.json\n", out_path.c_str()); return 1; }
-    fprintf(jf, "{\"capture\":\"post_moe_d_cur\",\"token\":\"last\",\"n_prompts\":%zu,\"n_visits\":%zu,\"hidden\":%zu,\"model\":\"%s\",\"projection\":%s,\"engine\":\"%s+%s\"}\n",
-            NP, NV, D, dump_json_escape(model_path).c_str(), projection_json.c_str(), INKLING_VERSION, INK_DUMP_GIT_);
+    if (g_dump_points.empty() && K == 1) {
+        fprintf(jf, "{\"capture\":\"post_moe_d_cur\",\"token\":\"last\",\"n_prompts\":%zu,\"n_visits\":%zu,\"hidden\":%zu,\"model\":\"%s\",\"projection\":%s,\"engine\":\"%s+%s\"}\n",
+                NP, NV, D, dump_json_escape(model_path).c_str(), projection_json.c_str(), INKLING_VERSION, INK_DUMP_GIT_);
+    } else {
+        std::string pl;
+        for (size_t q = 0; q < point_names.size(); ++q) pl += std::string(q ? "," : "") + "\"" + point_names[q] + "\"";
+        fprintf(jf, "{\"capture\":\"points\",\"points\":[%s],\"files\":{%s},\"token\":\"%s\",\"last\":%d,\"shape\":\"%s\",\"n_prompts\":%zu,\"n_visits\":%zu,\"hidden\":%zu,\"model\":\"%s\",\"projection\":%s,\"engine\":\"%s+%s\"}\n",
+                pl.c_str(), files_json.c_str(), K == 1 ? "last" : "last_k", K, K == 1 ? "[n_prompts,48,2304]" : "[n_prompts,K,48,2304] (k = 0 is position N-K, k = K-1 the last prompt token)",
+                NP, NV, D, dump_json_escape(model_path).c_str(), projection_json.c_str(), INKLING_VERSION, INK_DUMP_GIT_);
+    }
     std::fclose(jf);
-    printf("[dump-hidden] wrote %s [%zu,%zu,%zu] + .json + %s (backend=%s)\n", out_path.c_str(), NP, NV, D, embp.c_str(), backend->backend_name());
+    printf("[dump-hidden] wrote %s (%zu points, K=%d, n=%zu) + .json (backend=%s)\n", out_path.c_str(), point_names.size(), K, NP, backend->backend_name());
     return 0;
 }
 
@@ -1108,6 +1187,16 @@ int main(int argc, char** argv) {
             project_spec = next();
         } else if (a == "--project-dir") {
             project_dir = next();
+        } else if (a == "--project-at") {
+            g_proj_at = next();
+        } else if (a == "--project-read") {
+            g_proj_read = next();
+        } else if (a == "--project-read-dir") {
+            g_proj_read_dir = next();
+        } else if (a == "--dump-points") {
+            g_dump_points = next();
+        } else if (a == "--dump-last") {
+            g_dump_last = std::atoi(next().c_str());
         } else if (a == "--turbo") {
             turbo_preset = "turbo";
         } else if (a == "--turbo-max") {
@@ -1245,6 +1334,10 @@ int main(int argc, char** argv) {
                    "                          unit directions, so SCALE is the strength, not the file's norm). FILE: control-vector GGUF with f32 direction.<visit> (2304 values, visit 0..47).\n"
                    "                          per-visit: visit v uses direction.v (a missing one is skipped; the embedding uses direction.0); single:V: direction.V everywhere.\n"
                    "                          Start-time only. Refused with the SM120 / 5060 Ti fast set (use STRATA_INK_SM120=0) and with multi-GPU; prefill is the generic one. STRATA_INK_ABLATE_STAT=1 prints mean |h.v| per site at exit.\n"
+                   "                          --project-dir multi:A,B,C removes the span of direction.A, .B, .C (orthonormalised, applied one after the other) at every visit and the embedding.\n"
+                   "  --project-at write|read|both   (default write) read = project the sublayer inputs (attention Q, K, V; MoE) right before they are consumed; --project-read FILE[:SCALE] and\n"
+                   "                          --project-read-dir single:V|per-visit|multi:A,B,C give the read directions (default: the --project file and dir; attn_in.<v>, kv_in.<v>, moe_in.<v> tensors override direction.<v>).\n"
+                   "  --dump-hidden OUT.npy --prompt-ids @FILE [--dump-points post_moe,attn_in,kv_in,k_in,v_in,moe_in,post_attn] [--dump-last K]   one OUT.<point>.npy per point (post_moe = OUT.npy); K = last K prompt positions ([n,K,48,2304])\n"
                    "  --turbo | --turbo-max   opt-in router tail skip presets (answers differ slightly; CUDA and HIP; see docs/INKLING_TURBO.md)\n"
                    "  --kld-eval REF.bin --native PATH\n"
                    "  --serve --native PATH [--vision VISION] [--vision-reader auto|gpu|cpu] [--vision-idle-s N] [--dspark PATH] [--max-context N] [--parallel 1..64] [--gpu N] [--gpus 1..4] [--layer-split auto|K1,K2,...] [--kv auto|fp16|fp8|k8v8|k8v4] [--kv-offload auto|on|off] [--draft auto|dspark|off]\n",
@@ -1335,7 +1428,11 @@ int main(int argc, char** argv) {
     }
 #endif
 
-    if ((!project_spec.empty() || !project_dir.empty()) &&
+    if (dump_hidden.empty() && (!g_dump_points.empty() || g_dump_last != 1)) {
+        fprintf(stderr, "--dump-points / --dump-last only work with --dump-hidden\n");
+        return 2;
+    }
+    if (ablate_requested(project_spec, project_dir) &&
         (mode_info || mode_export || mode_selfcheck || mode_bench || !tkl_calib.empty() || !tgen_in.empty() || !tkl_corpus.empty() || !kld_ref.empty())) {
         // --project works with --serve, the direct generation mode, --dump-ref and --dump-hidden only: never silently ignored
         fprintf(stderr, "--project is not supported with this command (use --serve, a plain run with --gen, --dump-ref or --dump-hidden)\n");
@@ -1399,11 +1496,10 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (!project_spec.empty() || !project_dir.empty()) {
+    if (ablate_requested(project_spec, project_dir)) {
         // --project: start-time only, so every refusal is an error here (never a silent run without it)
         std::string perr;
-        if (project_spec.empty() || project_dir.empty()) perr = "--project and --project-dir go together";
-        else if (!backend->set_ablate(project_spec, project_dir, perr) && perr.empty()) perr = "--project failed";
+        if (!ablate_apply(*backend, project_spec, project_dir, perr) && perr.empty()) perr = "--project failed";
         if (!perr.empty()) {
             if (mode_serve) proto("ERR init: %s", perr.c_str());
             else fprintf(stderr, "init: %s\n", perr.c_str());

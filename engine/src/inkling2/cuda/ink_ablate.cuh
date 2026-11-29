@@ -112,11 +112,22 @@ struct InkAblateDev {
         d_dir = nullptr; d_stat = nullptr; d_pstat = nullptr; on = false;
     }
     // kind: 0 after the attention write, 1 after the MoE write (visit 0..47); kind -1: the embedding.
+    // nsub > 1 (multi:A,B,C): the orthonormal basis vectors one after the other, each a full projection (the first one carries the statistics).
     void apply(cudaStream_t st, float* d_cur, int M, int visit, int kind) const {
         if (!on || M <= 0) return;
         const int row = kind < 0 ? host.embed_row : host.visit_row[visit];
         if (row < 0) return;
-        k_ink_ablate<<<M, kAblThreads, 0, st>>>(d_cur, d_dir + (size_t) row * kAblHidden, cfg.scale, d_stat, kind < 0 ? 96 : visit * 2 + kind);
+        for (int j = 0; j < host.nsub; ++j)
+            k_ink_ablate<<<M, kAblThreads, 0, st>>>(d_cur, d_dir + (size_t) (row * host.nsub + j) * kAblHidden, cfg.scale, j == 0 ? d_stat : nullptr,
+                                                    kind < 0 ? 96 : visit * 2 + kind);
+    }
+    // Read-side projection: the sublayer input x (M rows, 2304 floats each) of the visit, right before it is consumed. Same kernel, no statistics.
+    void apply_input(cudaStream_t st, float* x, int M, int visit) const {
+        if (!on || M <= 0) return;
+        const int row = host.visit_row[visit];
+        if (row < 0) return;
+        for (int j = 0; j < host.nsub; ++j)
+            k_ink_ablate<<<M, kAblThreads, 0, st>>>(x, d_dir + (size_t) (row * host.nsub + j) * kAblHidden, cfg.scale, nullptr, 0);
     }
     // kind: 0 attention input, 1 MoE input of the visit. Only with STRATA_INK_ABLATE_STAT=1; reads x, changes nothing.
     void probe(cudaStream_t st, const float* x, int M, int visit, int kind) const {

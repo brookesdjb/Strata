@@ -73,6 +73,49 @@ int main() {
         CHECK(std::memcmp(ga.data() + 3 * kAblHidden, gb.data(), kAblHidden * 4) == 0);
         cudaFree(a); cudaFree(b);
     }
+    // multi: K orthonormal vectors applied one after the other by the real device path (InkAblateDev::apply_input) = the oracle's sequential subspace projection, bit for bit
+    {
+        const int K = 3;
+        std::vector<float> u((size_t) K * kAblHidden);
+        for (auto& x : u) x = nd(g);
+        for (int i = 0; i < K; ++i) {   // Gram-Schmidt on the host (the loader does the same in double)
+            float* ui = u.data() + (size_t) i * kAblHidden;
+            for (int k = 0; k < i; ++k) { double d = 0; for (int j = 0; j < kAblHidden; ++j) d += (double) ui[j] * u[(size_t) k * kAblHidden + j]; for (int j = 0; j < kAblHidden; ++j) ui[j] -= (float) d * u[(size_t) k * kAblHidden + j]; }
+            double nn = 0; for (int j = 0; j < kAblHidden; ++j) nn += (double) ui[j] * ui[j];
+            for (int j = 0; j < kAblHidden; ++j) ui[j] = (float) (ui[j] / std::sqrt(nn));
+        }
+        InkAblateDev dev;
+        dev.on = true; dev.cfg.scale = 1.0f;
+        dev.host.rows = K; dev.host.nsub = K;
+        for (int vv = 0; vv < kAblVisits; ++vv) dev.host.visit_row[vv] = 0;
+        cudaMalloc(&dev.d_dir, u.size() * 4);
+        cudaMemcpy(dev.d_dir, u.data(), u.size() * 4, cudaMemcpyHostToDevice);
+        for (float scale : {1.0f, 0.4f, 0.0f}) {
+            dev.cfg.scale = scale;
+            const int M = 9;
+            std::vector<float> h((size_t) M * kAblHidden);
+            for (auto& x : h) x = nd(g) * 3.0f;
+            std::vector<float> ref = h;
+            for (int r = 0; r < M; ++r) ink_ablate_ref_multi_row(ref.data() + (size_t) r * kAblHidden, u.data(), K, scale);
+            float* d = nullptr; cudaMalloc(&d, h.size() * 4); cudaMemcpy(d, h.data(), h.size() * 4, cudaMemcpyHostToDevice);
+            dev.apply_input(0, d, M, 17);
+            std::vector<float> got(h.size());
+            CHECK(cudaMemcpy(got.data(), d, h.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+            cudaFree(d);
+            CHECK(std::memcmp(got.data(), ref.data(), h.size() * 4) == 0);
+            if (scale == 1.0f) {
+                double worst = 0;
+                for (int r = 0; r < M; ++r) for (int k = 0; k < K; ++k) {
+                    double dd = 0, nn = 0;
+                    for (int j = 0; j < kAblHidden; ++j) { dd += (double) got[(size_t) r * kAblHidden + j] * u[(size_t) k * kAblHidden + j]; nn += (double) h[(size_t) r * kAblHidden + j] * h[(size_t) r * kAblHidden + j]; }
+                    worst = std::fmax(worst, std::fabs(dd) / std::sqrt(nn));
+                }
+                CHECK(worst < 1e-5);
+            }
+            if (scale == 0.0f) CHECK(std::memcmp(got.data(), h.data(), h.size() * 4) == 0);
+        }
+        dev.release();
+    }
     CHECK(cudaGetLastError() == cudaSuccess);
     cudaFree(d_v); cudaFree(d_stat);
     if (g_fail) { std::fprintf(stderr, "%d check(s) failed\n", g_fail); return 1; }

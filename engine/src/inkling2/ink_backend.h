@@ -142,6 +142,13 @@ public:
     // Opt-in residual projection (--project FILE[:SCALE] --project-dir single:V|per-visit, see ink_ablate.h). Start-time only: call once after init, before any step.
     // Only the CUDA backend has it; every other backend answers with an error, so a request for it is never silently ignored.
     virtual bool set_ablate(const std::string& file_scale, const std::string& dir, std::string& err) { (void)file_scale; (void)dir; err = "--project needs the CUDA backend (this is the " + std::string(backend_name()) + " backend)"; return false; }
+    // abl/read: the full set (--project-at write|read|both, --project-read FILE[:SCALE], --project-read-dir). at = "write" with no read file is exactly set_ablate().
+    virtual bool set_ablate_args(const std::string& file_scale, const std::string& dir, const std::string& at, const std::string& read_file_scale,
+                                 const std::string& read_dir, std::string& err) {
+        if ((at.empty() || at == "write") && read_file_scale.empty() && read_dir.empty()) return set_ablate(file_scale, dir, err);
+        err = "--project-at / --project-read need the CUDA backend (this is the " + std::string(backend_name()) + " backend)";
+        return false;
+    }
     virtual std::string ablate_info() const { return "off"; }   // "off" or "<single:V|per-visit>:<scale>" (INFO line field ablate=)
     virtual bool tail_calib(std::vector<double>& sum, std::vector<uint64_t>& cnt, bool reset) { (void)sum; (void)cnt; (void)reset; return false; }
 
@@ -149,6 +156,12 @@ public:
     // (+ the embedding output) and takes the generic chronological path (no macro / layer-major prefill, no CUDA graph, no bf16-residual prefill).
     // hidden_dump_enable(true) allocates, (false) frees; hidden_dump_read fills out[48*2304] (visits) and embed[2304] from the last forward_batch. Only the single-GPU CUDA backend has it.
     virtual bool hidden_dump_enable(bool on, std::string& err) { (void)on; err = "this backend has no hidden-state dump (CUDA only)"; return false; }
+    // abl/read: --dump-points / --dump-last. Call BEFORE hidden_dump_enable(true): mask bit i (0 attn_in, 1 k_in, 2 v_in, 3 moe_in, 4 post_attn) asks for that point, K = how many of the
+    // last prompt positions to keep. hidden_dump_total(N) tells the engine the prompt length N before the prompt is run (the last K positions are N-K..N-1, whatever the chunking).
+    // hidden_dump_read_point(p, out, n): p = -1 the embedding output [K][2304], 0 post_moe [48][K][2304], 1 + i the point i [48][K][2304]; n = the float count of out.
+    virtual bool hidden_dump_points(int mask, int K, std::string& err) { (void)mask; (void)K; err = "this backend has no hidden-state dump (CUDA only)"; return false; }
+    virtual bool hidden_dump_total(int N) { (void)N; return false; }
+    virtual bool hidden_dump_read_point(int p, float* out, size_t n, std::string& err) { (void)p; (void)out; (void)n; err = "this backend has no hidden-state dump (CUDA only)"; return false; }
     virtual bool hidden_dump_read(float* visits48, float* embed, std::string& err) { (void)visits48; (void)embed; err = "this backend has no hidden-state dump (CUDA only)"; return false; }
 
     // Batched 48-visit forward across 1..64 active slots!
