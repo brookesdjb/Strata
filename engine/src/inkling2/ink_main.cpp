@@ -578,6 +578,7 @@ static int cmd_dump_hidden(const std::string& model_path, const std::string& out
     const int K = g_dump_last;
     if (K < 1) { fprintf(stderr, "--dump-last must be 1 or more\n"); return 2; }
     bool want_post_moe = g_dump_points.empty();
+    bool want_kv_in = false;
     int pmask = 0;   // bit 0 attn_in, 1 k_in, 2 v_in, 3 moe_in, 4 post_attn
     std::vector<std::string> point_names;   // in output order
     if (!g_dump_points.empty()) {
@@ -591,15 +592,19 @@ static int cmd_dump_hidden(const std::string& model_path, const std::string& out
             else if (t == "attn_in") pmask |= 1;
             else if (t == "k_in") pmask |= 2;
             else if (t == "v_in") pmask |= 4;
-            else if (t == "kv_in") pmask |= 6;
+            else if (t == "kv_in") { pmask |= 2; want_kv_in = true; }   // kv_in = the K input (file OUT.kv_in.npy); v_in is its own point
             else if (t == "moe_in") pmask |= 8;
             else if (t == "post_attn") pmask |= 16;
-            else { fprintf(stderr, "--dump-points: unknown point '%s' (post_moe, attn_in, kv_in (= k_in + v_in), k_in, v_in, moe_in, post_attn)\n", t.c_str()); return 2; }
+            else { fprintf(stderr, "--dump-points: unknown point '%s' (post_moe, attn_in, kv_in (= the K input), k_in, v_in, moe_in, post_attn)\n", t.c_str()); return 2; }
         }
     }
     if (want_post_moe) point_names.push_back("post_moe");
     static const char* kPtName[5] = {"attn_in", "k_in", "v_in", "moe_in", "post_attn"};
-    for (int i = 0; i < 5; ++i) if (pmask & (1 << i)) point_names.push_back(kPtName[i]);
+    for (int i = 0; i < 5; ++i) {
+        if (!(pmask & (1 << i))) continue;
+        if (i == 1 && want_kv_in) point_names.push_back("kv_in");   // the K input under the name kv_in
+        else point_names.push_back(kPtName[i]);
+    }
     for (const auto& pr : prompts) if ((int)pr.size() < K) { fprintf(stderr, "--dump-last %d: a prompt has only %zu tokens\n", K, pr.size()); return 2; }
     if (!backend->hidden_dump_points(pmask, K, err)) { fprintf(stderr, "dump-hidden: %s\n", err.c_str()); return 2; }
     if (!backend->hidden_dump_enable(true, err)) { fprintf(stderr, "dump-hidden: %s\n", err.c_str()); return 1; }
@@ -608,7 +613,7 @@ static int cmd_dump_hidden(const std::string& model_path, const std::string& out
     std::vector<std::vector<float>> pts(point_names.size(), std::vector<float>(NP * KK * NV * D));
     std::vector<float> emb(NP * KK * D), logits(static_cast<size_t>(V)), tmp(KK * NV * D);
     StepBatch batch;
-    auto point_id = [&](const std::string& n) { if (n == "post_moe") return 0; for (int i = 0; i < 5; ++i) if (n == kPtName[i]) return i + 1; return -2; };
+    auto point_id = [&](const std::string& n) { if (n == "post_moe") return 0; if (n == "kv_in") return 2; for (int i = 0; i < 5; ++i) if (n == kPtName[i]) return i + 1; return -2; };
     for (size_t pi = 0; pi < NP; ++pi) {
         const auto& ids = prompts[pi];
         backend->reset_slot(0);
@@ -1337,7 +1342,7 @@ int main(int argc, char** argv) {
                    "                          --project-dir multi:A,B,C removes the span of direction.A, .B, .C (orthonormalised, applied one after the other) at every visit and the embedding.\n"
                    "  --project-at write|read|both   (default write) read = project the sublayer inputs (attention Q, K, V; MoE) right before they are consumed; --project-read FILE[:SCALE] and\n"
                    "                          --project-read-dir single:V|per-visit|multi:A,B,C give the read directions (default: the --project file and dir; attn_in.<v>, kv_in.<v>, moe_in.<v> tensors override direction.<v>).\n"
-                   "  --dump-hidden OUT.npy --prompt-ids @FILE [--dump-points post_moe,attn_in,kv_in,k_in,v_in,moe_in,post_attn] [--dump-last K]   one OUT.<point>.npy per point (post_moe = OUT.npy); K = last K prompt positions ([n,K,48,2304])\n"
+                   "  --dump-hidden OUT.npy --prompt-ids @FILE [--dump-points post_moe,attn_in,kv_in,v_in,moe_in,post_attn] [--dump-last K]   one OUT.<point>.npy per point (post_moe = OUT.npy); K = last K prompt positions ([n,K,48,2304])\n"
                    "  --turbo | --turbo-max   opt-in router tail skip presets (answers differ slightly; CUDA and HIP; see docs/INKLING_TURBO.md)\n"
                    "  --kld-eval REF.bin --native PATH\n"
                    "  --serve --native PATH [--vision VISION] [--vision-reader auto|gpu|cpu] [--vision-idle-s N] [--dspark PATH] [--max-context N] [--parallel 1..64] [--gpu N] [--gpus 1..4] [--layer-split auto|K1,K2,...] [--kv auto|fp16|fp8|k8v8|k8v4] [--kv-offload auto|on|off] [--draft auto|dspark|off]\n",
