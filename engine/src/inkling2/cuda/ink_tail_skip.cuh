@@ -66,6 +66,9 @@ struct InkTailArgs {
     const uint16_t* fb = nullptr;       // [24 * 128]
     const float* comp = nullptr;        // [24 * 2304]
     int* mask_out = nullptr;            // [tokens] drop candidates (calibration)
+    // opt-in router bias (--router-bias / --router-mask, ink_router.h): this visit's [128] table row (-inf = forbidden expert); nullptr = off
+    const float* rbias = nullptr;
+    int rb_select = 0;                  // 0: bias on the logit before the sigmoid; 1: bias on the selection score only
 };
 
 inline InkTailCfg& ink_tail_cfg_ref() { static InkTailCfg c; return c; }

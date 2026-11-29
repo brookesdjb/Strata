@@ -233,10 +233,19 @@ __global__ void __launch_bounds__(32) k_ink_router_select_topk8(
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const int e = lane + 32 * j;
-        const float p = 1.0f / (1.0f + expf(-lg[e]));
         id[j] = e;
-        pr[j] = p;
-        sc[j] = p + gate_b[e];
+        if (ta.rbias == nullptr) {   // the shipped path (no --router-bias): the same operations as before
+            const float p = 1.0f / (1.0f + expf(-lg[e]));
+            pr[j] = p;
+            sc[j] = p + gate_b[e];
+        } else {
+            const float rb = ta.rbias[e];
+            const bool forbid = isinf(rb);   // --router-mask: bias -inf
+            const float l = (ta.rb_select || forbid) ? lg[e] : lg[e] + rb;
+            const float p = 1.0f / (1.0f + expf(-l));
+            pr[j] = p;
+            sc[j] = forbid ? -1e30f : ((p + gate_b[e]) + (ta.rb_select ? rb : 0.0f));
+        }
     }
 
     int best_id[kInkTopK];
@@ -4242,6 +4251,13 @@ struct InkTailDevTables {
 constexpr int kInkTailMaskCap = 16384;
 inline InkTailDevTables& ink_tail_dev() { static InkTailDevTables t; return t; }
 
+// --router-bias / --router-mask: the device table [48 * 128] (scale applied, -inf = forbidden) and the mode; tab == nullptr = off. Allocated once at start-up.
+struct InkRouterDev {
+    float* tab = nullptr;
+    int mode = 0;
+};
+inline InkRouterDev& ink_router_dev() { static InkRouterDev d; return d; }
+
 inline bool ink_tail_load_file(const std::string& path, void** dev, size_t bytes) {
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) { std::fprintf(stderr, "[InkCUDA] tail skip: cannot open %s\n", path.c_str()); return false; }
@@ -4340,7 +4356,12 @@ inline void launch_ink_moe_router(
             (!force_exact_dec && ink_has_int8_tc()) ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F,
             CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     }
-    const InkTailArgs ta = tail_ok ? ink_tail_args_now(ws.y_pair, tail_ex) : InkTailArgs{};   // on = 0: the kernel runs as before
+    InkTailArgs ta = tail_ok ? ink_tail_args_now(ws.y_pair, tail_ex) : InkTailArgs{};   // on = 0: the kernel runs as before
+    {   // opt-in --router-bias / --router-mask (ink_router_dev().tab = [48 * 128] on the device, null = off)
+        const InkRouterDev& rd = ink_router_dev();
+        const int rv = ink_tail_cur_visit();
+        if (rd.tab != nullptr && rv >= 0 && rv < 48) { ta.rbias = rd.tab + (size_t)rv * kInkExperts; ta.rb_select = rd.mode; }
+    }
     k_ink_router_select_topk8<<<M, 32, 0, st>>>(ws.r_logits, gate_b, ws.topk_idx, ws.topk_w, route_scale, M, ta);
     ink_moe_mark(0);
 }

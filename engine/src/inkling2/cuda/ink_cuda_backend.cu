@@ -10,6 +10,7 @@
 #include "ink_dspark.cuh"
 #include "ink_rtx5090_bspec.cuh"
 #include "ink_runner.cuh"
+#include "../ink_router.h"
 #include "ink_5090_draft_policy.cuh"
 #include "ink_spec.cuh"
 #include "ink_topk.cuh"
@@ -404,6 +405,85 @@ public:
         return true;
     }
     std::string ablate_info() const override { return (initialized_ && runner_ && runner_->abl_any()) ? abl_info_ : "off"; }
+
+    // ---- --router-bias / --router-mask (abl/router, ink_router.h) ----
+    bool set_router(const std::string& bias_file_scale, const std::string& mode, const std::string& mask, std::string& err) override {
+        if (!initialized_ || !runner_) { err = "CUDA backend not initialized"; return false; }
+        strata::ink::InkRouterCfg rc;
+        if (!bias_file_scale.empty()) {
+            rc.bias_on = true;
+            if (!strata::ink::ink_router_parse_file_scale(bias_file_scale, rc.file, rc.scale, err)) return false;
+        }
+        if (!mode.empty() && !strata::ink::ink_router_parse_mode(mode, rc.mode, err)) return false;
+        if (!mode.empty() && !rc.bias_on) { err = "--router-bias-mode needs --router-bias"; return false; }
+        if (!mask.empty() && !strata::ink::ink_router_parse_mask(mask, rc.mask, err)) return false;
+        if (!rc.on()) return true;
+        const int dev = model_.primary_gpu;
+        const auto& s120 = strata::ink::sm120_cfg(dev);
+        if (s120.any || strata::ink::ink_rtx5060ti_cfg(dev).enabled || strata::ink::rtx5090::moe_opt_on()) {
+            err = "--router-bias / --router-mask do not work with the SM120 / RTX 5060 Ti fast set (their fused router kernels are not hooked); start with STRATA_INK_SM120=0 and no STRATA_INK_SM120_* / STRATA_INK_5060TI_* parts";
+            return false;
+        }
+        if (model_.ls_active || model_.ep2_active) { err = "--router-bias / --router-mask do not work with a multi-GPU layer split or EP2"; return false; }
+        if (model_.hybrid.active) { err = "--router-bias / --router-mask do not work with host-streamed experts (the hybrid path has its own router launch; use all experts in VRAM)"; return false; }
+        if (strata::ink::ink_tail_cfg().on) { err = "--router-bias / --router-mask do not combine with the tail skip"; return false; }
+        strata::ink::InkRouterTable tab;
+        if (!strata::ink::ink_router_load(rc, tab, err)) return false;
+        for (int v = 0; v < 48; ++v)
+            if (strata::ink::ink_router_visit_phys(v) != strata::ink::ink_visit_phys(v)) { err = "internal error: visit -> layer map differs from the engine's"; return false; }
+        cudaStreamSynchronize(runner_->st);
+        auto& rd = strata::ink::ink_router_dev();
+        if (rd.tab == nullptr && cudaMalloc((void**)&rd.tab, tab.bias.size() * sizeof(float)) != cudaSuccess) { (void)cudaGetLastError(); rd.tab = nullptr; err = "no memory for the router table"; return false; }
+        if (cudaMemcpy(rd.tab, tab.bias.data(), tab.bias.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) { err = "cannot upload the router table"; return false; }
+        rd.mode = rc.mode;
+        runner_->rt_bias_on = true;
+        rt_info_ = strata::ink::ink_router_info(rc, tab);
+        for (auto& e : runner_->graph_cache) if (e.exec) cudaGraphExecDestroy(e.exec);
+        runner_->graph_cache.clear();
+        for (auto& e : runner_->prefix_core_graph_cache) if (e.exec) cudaGraphExecDestroy(e.exec);
+        runner_->prefix_core_graph_cache.clear();
+        std::fprintf(stderr, "[inkling] router bias on (%s, rows %d, %d masked, digest %016llx): logit += scale*bias before the sigmoid (mode logit) or score += bias (mode select), top-8 and renormalised weights as before; generic prefill only\n",
+                     rt_info_.c_str(), tab.src_rows, tab.n_masked, (unsigned long long) tab.digest);
+        return true;
+    }
+    std::string router_info() const override { return (initialized_ && runner_ && runner_->rt_bias_on) ? rt_info_ : "off"; }
+    bool router_dump_enable(bool on, std::string& err) override {
+        if (!initialized_ || !runner_) { err = "CUDA backend not initialized"; return false; }
+        if (!on) {
+            cudaStreamSynchronize(runner_->st);
+            for (float** q : {&runner_->rt_lg, &runner_->rt_id, &runner_->rt_w}) if (*q) { cudaFree(*q); *q = nullptr; }
+            return true;
+        }
+        if (!runner_->dump_dev) { err = "--dump-router needs the hidden-state dump machinery enabled first"; return false; }
+        if (model_.ls_active || model_.ep2_active) { err = "--dump-router does not work with a multi-GPU layer split or EP2"; return false; }
+        if (model_.hybrid.active) { err = "--dump-router does not work with host-streamed experts (the hybrid router path is not hooked)"; return false; }
+        const auto& s120 = strata::ink::sm120_cfg(model_.primary_gpu);
+        if (s120.any || strata::ink::ink_rtx5060ti_cfg(model_.primary_gpu).enabled || strata::ink::rtx5090::moe_opt_on()) {
+            err = "--dump-router does not work with the SM120 / RTX 5060 Ti fast set (fused router kernels); start with STRATA_INK_SM120=0";
+            return false;
+        }
+        if (runner_->rt_lg) return true;
+        const size_t K = (size_t) runner_->dump_K;
+        const size_t nl = 48 * K * strata::ink::kInkExperts, ni = 48 * K * strata::ink::kInkTopK;
+        if (cudaMalloc((void**)&runner_->rt_lg, nl * 4) != cudaSuccess || cudaMalloc((void**)&runner_->rt_id, ni * 4) != cudaSuccess || cudaMalloc((void**)&runner_->rt_w, ni * 4) != cudaSuccess) {
+            (void)cudaGetLastError(); err = "no memory for the router dump"; return false;
+        }
+        cudaMemset(runner_->rt_lg, 0, nl * 4);
+        cudaMemset(runner_->rt_id, 0xff, ni * 4);   // -1 = not written
+        cudaMemset(runner_->rt_w, 0, ni * 4);
+        for (auto& e : runner_->graph_cache) if (e.exec) cudaGraphExecDestroy(e.exec);
+        runner_->graph_cache.clear();
+        return true;
+    }
+    bool router_dump_read(float* lg, int32_t* ids, float* w, std::string& err) override {
+        if (!initialized_ || !runner_ || !runner_->rt_lg) { err = "router dump is not enabled"; return false; }
+        const size_t K = (size_t) runner_->dump_K;
+        INK_CK(cudaStreamSynchronize(runner_->st));
+        if (cudaMemcpy(lg, runner_->rt_lg, 48 * K * strata::ink::kInkExperts * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(ids, runner_->rt_id, 48 * K * strata::ink::kInkTopK * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(w, runner_->rt_w, 48 * K * strata::ink::kInkTopK * 4, cudaMemcpyDeviceToHost) != cudaSuccess) { err = "copy of the router dump failed"; return false; }
+        return true;
+    }
 
     // ---- --dump-hidden (abl-dump; abl/read: points and the last K positions) ----
     bool hidden_dump_points(int mask, int K, std::string& err) override {
@@ -2810,6 +2890,7 @@ private:
     };
 
     bool initialized_ = false;
+    std::string rt_info_ = "off";    // the INFO field router_bias=
     std::string abl_info_ = "off";   // the INFO field ablate= (set by set_ablate_args)
     int dump_mask_req_ = 0, dump_K_req_ = 1;   // --dump-points / --dump-last, applied by hidden_dump_enable
     int gpu_id_ = 0;

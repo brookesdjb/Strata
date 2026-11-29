@@ -2660,16 +2660,22 @@ struct InkCudaRunner {
     std::vector<GraphEntry> prefix_core_graph_cache;
     InkAblateDev rd_attn, rd_kv, rd_moe;   // --project-at read|both: the read-side projection of the attention Q input, the K and V inputs and the MoE input (all on or all off)
     bool abl_any() const { return abl.on || rd_attn.on; }   // any projection: the generic chronological prefill only
+    // --dump-router (ink_router.h): per visit, for the last dump_K prompt positions, the raw router logits [128], the selected ids [8] (int32 bits) and weights [8]; nullptr = off
+    float* rt_lg = nullptr;   // [48][dump_K][128]
+    float* rt_id = nullptr;   // [48][dump_K][8]  (int32, stored through a float* so dump_rows can copy it)
+    float* rt_w = nullptr;    // [48][dump_K][8]
+    bool rt_bias_on = false;  // --router-bias / --router-mask: ink_router_dev().tab is set
+    bool generic_only() const { return abl_any() || rt_bias_on || rt_lg != nullptr; }   // projection, router bias or router dump: the generic chronological prefill only
     // --dump-hidden: copy the part of the chunk (M rows of src, the first at absolute position dump_p0) that lies in the last dump_K prompt positions to base[visit][slot]
-    void dump_rows(float* base, int visit, const float* src, int M) {
+    void dump_rows(float* base, int visit, const float* src, int M, int width = kInkHidden) {
         if (!base) return;
         const int K = dump_K;
         const int N = dump_N > 0 ? dump_N : dump_p0 + M;
         const int lo = std::max(0, N - K - dump_p0), hi = std::min(M, N - dump_p0);
         if (hi <= lo) return;
         const int slot = dump_p0 + lo - (N - K);
-        INK_CK(cudaMemcpyAsync(base + ((size_t)visit * K + slot) * kInkHidden, src + (size_t)lo * kInkHidden,
-                               (size_t)(hi - lo) * kInkHidden * 4, cudaMemcpyDeviceToDevice, st));
+        INK_CK(cudaMemcpyAsync(base + ((size_t)visit * K + slot) * width, src + (size_t)lo * width,
+                               (size_t)(hi - lo) * width * 4, cudaMemcpyDeviceToDevice, st));
     }
     InkAblateDev abl;   // --project: the directions on the device (allocated once); abl.on = false by default
     // Every captured decode graph holds the K/V descriptor pointers and the lane it was captured with: when the K/V layout changes (elastic tier-1 growth, a new device cap)
@@ -5688,6 +5694,11 @@ struct InkCudaRunner {
             }
         }
         abl.apply(st, d_cur, M, visit, 1);   // --project: after the complete MoE write (every branch above)
+        if (rt_lg) {   // --dump-router: the router's decision of this visit (generic path: the router ran inside launch_ink_moe on cur_moe_ws)
+            dump_rows(rt_lg, visit, cur_moe_ws->r_logits, M, kInkExperts);
+            dump_rows(rt_id, visit, reinterpret_cast<const float*>(cur_moe_ws->topk_idx), M, kInkTopK);
+            dump_rows(rt_w, visit, cur_moe_ws->topk_w, M, kInkTopK);
+        }
         prof_mark_end(2);
         dbg_hash(visit * 4 + 3, cur_moe_ws->r_logits, M, kInkExperts);
         dbg_hash(visit * 4 + 2, d_cur, M, kInkHidden);
@@ -5731,7 +5742,7 @@ struct InkCudaRunner {
             }
         };
 
-        const bool pf_bf16_res = (!abl_any() && mode == 0 && M >= 1024 && fp8_eng.cache_ready && fp8_eng.lt_ok &&
+        const bool pf_bf16_res = (!generic_only() && mode == 0 && M >= 1024 && fp8_eng.cache_ready && fp8_eng.lt_ok &&
                                   !m.ls_active && !rtx5090::exact_mode_on() && !dbg_hash_on && !dump_dev &&
                                   (((M + 31) & ~31) <= max_batch) && (((M + 31) & ~31) <= fp8_eng.max_m));
         const size_t blk_bytes = pf_bf16_res ? (n_hid * 2) : (n_hid * 4);
@@ -5842,7 +5853,7 @@ struct InkCudaRunner {
     }
 
     bool can_layer_major_prefill() const noexcept {
-        if (abl_any()) return false;   // --project: the generic chronological prefill only
+        if (generic_only()) return false;   // --project / --router-bias / --dump-router: the generic chronological prefill only
         if (!ink_rtx5060ti_cfg(m.primary_gpu).prefill_lm || !sm120::available()) return false;
         if (m.ls_active || m.ep2_active || !m.hybrid.active || m.hybrid.ssd_only || m.hybrid.tier_on) return false;
         if (max_passes_override != 0 || m.n_host_experts == 0) return false;
@@ -5957,7 +5968,7 @@ struct InkCudaRunner {
     }
 
     bool can_allvram_macro_prefill() const noexcept {
-        if (abl_any()) return false;   // --project: the generic chronological prefill only
+        if (generic_only()) return false;   // --project / --router-bias / --dump-router: the generic chronological prefill only
         if (!ink_rtx5060ti_cfg(m.primary_gpu).prefill_lm || !sm120::available()) return false;
         if (!m.all_sf4_vram || m.ls_active || m.ep2_active || max_passes_override != 0 || m.n_host_experts != 0) return false;
         return (d_pf_slab != nullptr && d_pf_slab_bytes >= (72ull << 20));

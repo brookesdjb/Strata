@@ -150,6 +150,14 @@ public:
         return false;
     }
     virtual std::string ablate_info() const { return "off"; }   // "off" or "<single:V|per-visit>:<scale>" (INFO line field ablate=)
+    // abl/router (ink_router.h): --router-bias FILE[:SCALE] --router-bias-mode logit|select --router-mask V:E,... Start-time only. Any argument may be empty; all empty = off.
+    virtual bool set_router(const std::string& bias_file_scale, const std::string& mode, const std::string& mask, std::string& err) {
+        (void)bias_file_scale; (void)mode; (void)mask; err = "--router-bias / --router-mask need the CUDA backend (this is the " + std::string(backend_name()) + " backend)"; return false;
+    }
+    virtual std::string router_info() const { return "off"; }   // INFO field router_bias=
+    // --dump-router: call after hidden_dump_enable(true) (it uses the same K and chunk bookkeeping). read: lg [48][K][128], ids [48][K][8] (int32), w [48][K][8] of the last prompt run.
+    virtual bool router_dump_enable(bool on, std::string& err) { (void)on; err = "--dump-router needs the CUDA backend (this is the " + std::string(backend_name()) + " backend)"; return false; }
+    virtual bool router_dump_read(float* lg, int32_t* ids, float* w, std::string& err) { (void)lg; (void)ids; (void)w; err = "no router dump"; return false; }
     virtual bool tail_calib(std::vector<double>& sum, std::vector<uint64_t>& cnt, bool reset) { (void)sum; (void)cnt; (void)reset; return false; }
 
     // --dump-hidden (abl-dump): while on, every forward_batch records, for the LAST token row of the batch, d_cur after the MoE write of each of the 48 visits

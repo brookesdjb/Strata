@@ -423,6 +423,14 @@ static int cmd_kld_eval(const std::string& model_path, const std::string& ref_pa
 static std::string g_proj_at, g_proj_read, g_proj_read_dir;   // --project-at write|read|both, --project-read FILE[:SCALE], --project-read-dir single:V|per-visit|multi:A,B,C
 static std::string g_dump_points;                              // --dump-points LIST (empty = post_moe only)
 static int g_dump_last = 1;                                    // --dump-last K
+static std::string g_router_bias, g_router_mode, g_router_mask, g_dump_router;   // --router-bias FILE[:SCALE], --router-bias-mode logit|select, --router-mask V:E,..., --dump-router OUT.npy (abl/router)
+static bool router_requested() { return !g_router_bias.empty() || !g_router_mode.empty() || !g_router_mask.empty(); }
+// applies --router-bias / --router-mask to a started backend; an error text on any problem (never a silent run without it)
+static bool router_apply(InkBackend& backend, std::string& err) {
+    if (!router_requested()) return true;
+    if (!backend.set_router(g_router_bias, g_router_mode, g_router_mask, err)) { if (err.empty()) err = "--router-bias failed"; return false; }
+    return true;
+}
 // true when any projection flag was given
 static bool ablate_requested(const std::string& project_spec, const std::string& project_dir) {
     return !project_spec.empty() || !project_dir.empty() || !g_proj_at.empty() || !g_proj_read.empty() || !g_proj_read_dir.empty();
@@ -447,6 +455,7 @@ static int cmd_dump_ref(const std::string& model_path, const std::string& out_pa
         fprintf(stderr, "init: %s\n", err.c_str());
         return 1;
     }
+    if (!router_apply(*backend, err)) { fprintf(stderr, "init: %s\n", err.c_str()); return 2; }   // --router-bias / --router-mask
     if (ablate_requested(project_spec, project_dir)) {   // --project: the reference logits of the projected run
         if (!ablate_apply(*backend, project_spec, project_dir, err)) { fprintf(stderr, "init: %s\n", err.c_str()); return 2; }
     }
@@ -498,8 +507,8 @@ static int cmd_dump_ref(const std::string& model_path, const std::string& out_pa
 #else
 #define INK_DUMP_GIT_ "unknown"
 #endif
-static bool dump_write_npy(const std::string& path, const float* data, const std::vector<size_t>& shape, std::string& err) {
-    std::string d = "{'descr': '<f4', 'fortran_order': False, 'shape': (";
+static bool dump_write_npy(const std::string& path, const float* data, const std::vector<size_t>& shape, std::string& err, const char* descr = "<f4") {
+    std::string d = std::string("{'descr': '") + descr + "', 'fortran_order': False, 'shape': (";
     for (size_t i = 0; i < shape.size(); ++i) { d += std::to_string(shape[i]); d += (shape.size() == 1 || i + 1 < shape.size()) ? "," : ""; if (i + 1 < shape.size()) d += " "; }
     d += "), }";
     size_t total = 10 + d.size() + 1;
@@ -525,7 +534,7 @@ static std::string dump_json_escape(const std::string& s) {
 }
 static int cmd_dump_hidden(const std::string& model_path, const std::string& out_path, const std::string& prompt_ids_text,
                            const BackendOpts& bopts, bool force_cpu, const std::string& project_spec, const std::string& project_dir) {
-    if (prompt_ids_text.empty()) { fprintf(stderr, "--dump-hidden needs --prompt-ids @FILE (one prompt per line)\n"); return 2; }
+    if (prompt_ids_text.empty()) { fprintf(stderr, "--dump-hidden / --dump-router needs --prompt-ids @FILE (one prompt per line)\n"); return 2; }
     std::vector<std::vector<int32_t>> prompts;
     {
         std::string err;
@@ -558,6 +567,7 @@ static int cmd_dump_hidden(const std::string& model_path, const std::string& out
         fprintf(stderr, "init: %s\n", err.c_str());
         return 1;
     }
+    if (!router_apply(*backend, err)) { fprintf(stderr, "init: %s\n", err.c_str()); return 2; }   // --router-bias / --router-mask: the dump then shows the biased run
     // --project: the dump then shows the projected run (h.v ~ 0 after every MoE write; with --project-at read|both x.v ~ 0 at the read points); the sidecar says which projection
     std::string projection_json = "\"off\"";
     if (ablate_requested(project_spec, project_dir)) {
@@ -577,7 +587,8 @@ static int cmd_dump_hidden(const std::string& model_path, const std::string& out
     // --dump-points / --dump-last
     const int K = g_dump_last;
     if (K < 1) { fprintf(stderr, "--dump-last must be 1 or more\n"); return 2; }
-    bool want_post_moe = g_dump_points.empty();
+    const bool hidden_out = !out_path.empty();   // false: --dump-router alone (the hidden-state machinery runs for its chunk bookkeeping, nothing of it is written)
+    bool want_post_moe = g_dump_points.empty() && hidden_out;
     bool want_kv_in = false;
     int pmask = 0;   // bit 0 attn_in, 1 k_in, 2 v_in, 3 moe_in, 4 post_attn
     std::vector<std::string> point_names;   // in output order
@@ -608,7 +619,11 @@ static int cmd_dump_hidden(const std::string& model_path, const std::string& out
     for (const auto& pr : prompts) if ((int)pr.size() < K) { fprintf(stderr, "--dump-last %d: a prompt has only %zu tokens\n", K, pr.size()); return 2; }
     if (!backend->hidden_dump_points(pmask, K, err)) { fprintf(stderr, "dump-hidden: %s\n", err.c_str()); return 2; }
     if (!backend->hidden_dump_enable(true, err)) { fprintf(stderr, "dump-hidden: %s\n", err.c_str()); return 1; }
+    const bool want_router = !g_dump_router.empty();
+    if (want_router && !backend->router_dump_enable(true, err)) { fprintf(stderr, "dump-router: %s\n", err.c_str()); return 2; }
     const size_t D = 2304, NV = 48, NP = prompts.size(), KK = (size_t) K;
+    std::vector<float> rt_lg(want_router ? NP * KK * NV * 128 : 0), rt_w(want_router ? NP * KK * NV * 8 : 0);
+    std::vector<int32_t> rt_id(want_router ? NP * KK * NV * 8 : 0);
     const int32_t V = mf.m.c.vocab_unpadded;
     std::vector<std::vector<float>> pts(point_names.size(), std::vector<float>(NP * KK * NV * D));
     std::vector<float> emb(NP * KK * D), logits(static_cast<size_t>(V)), tmp(KK * NV * D);
@@ -630,10 +645,48 @@ static int cmd_dump_hidden(const std::string& model_path, const std::string& out
                     std::memcpy(dst + (k * NV + v) * D, tmp.data() + (v * KK + k) * D, D * sizeof(float));
             for (size_t k = 0; k < KK * NV * D; ++k) if (!std::isfinite(dst[k])) { fprintf(stderr, "dump-hidden: non-finite value in prompt %zu (%s)\n", pi + 1, point_names[q].c_str()); return 1; }
         }
+        if (want_router) {
+            // the device layout is [visit][k][...]; the file is [k][visit][...]
+            std::vector<float> tl(KK * NV * 128), tw(KK * NV * 8);
+            std::vector<int32_t> ti(KK * NV * 8);
+            if (!backend->router_dump_read(tl.data(), ti.data(), tw.data(), err)) { fprintf(stderr, "dump-router: %s\n", err.c_str()); return 1; }
+            for (size_t v = 0; v < NV; ++v)
+                for (size_t k = 0; k < KK; ++k) {
+                    std::memcpy(rt_lg.data() + (((pi * KK + k) * NV) + v) * 128, tl.data() + (v * KK + k) * 128, 128 * sizeof(float));
+                    std::memcpy(rt_w.data() + (((pi * KK + k) * NV) + v) * 8, tw.data() + (v * KK + k) * 8, 8 * sizeof(float));
+                    std::memcpy(rt_id.data() + (((pi * KK + k) * NV) + v) * 8, ti.data() + (v * KK + k) * 8, 8 * sizeof(int32_t));
+                }
+            for (size_t q = 0; q < KK * NV * 8; ++q) {
+                const int32_t id = rt_id[pi * KK * NV * 8 + q];
+                if (id < 0 || id >= 128 || !std::isfinite(rt_w[pi * KK * NV * 8 + q])) { fprintf(stderr, "dump-router: prompt %zu has an unwritten or invalid router slot\n", pi + 1); return 1; }
+            }
+            for (size_t q = 0; q < KK * NV * 128; ++q) if (!std::isfinite(rt_lg[pi * KK * NV * 128 + q])) { fprintf(stderr, "dump-router: non-finite logit in prompt %zu\n", pi + 1); return 1; }
+        }
         if (want_post_moe && !backend->hidden_dump_read_point(-1, emb.data() + pi * KK * D, KK * D, err)) { fprintf(stderr, "dump-hidden: %s\n", err.c_str()); return 1; }
         fprintf(stderr, "[dump-hidden] prompt %zu/%zu (%zu tokens)\n", pi + 1, NP, ids.size());
     }
+    if (want_router) {
+        (void)backend->router_dump_enable(false, err);
+        std::string rb = g_dump_router;
+        if (rb.size() > 4 && rb.compare(rb.size() - 4, 4, ".npy") == 0) rb.resize(rb.size() - 4);
+        const std::string fl = g_dump_router, fi = rb + ".ids.npy", fw = rb + ".w.npy";
+        const bool ok = (K == 1)
+            ? dump_write_npy(fl, rt_lg.data(), {NP, NV, 128}, err) && dump_write_npy(fi, reinterpret_cast<const float*>(rt_id.data()), {NP, NV, 8}, err, "<i4") && dump_write_npy(fw, rt_w.data(), {NP, NV, 8}, err)
+            : dump_write_npy(fl, rt_lg.data(), {NP, KK, NV, 128}, err) && dump_write_npy(fi, reinterpret_cast<const float*>(rt_id.data()), {NP, KK, NV, 8}, err, "<i4") && dump_write_npy(fw, rt_w.data(), {NP, KK, NV, 8}, err);
+        if (!ok) { fprintf(stderr, "dump-router: %s\n", err.c_str()); return 1; }
+        FILE* rj = std::fopen((g_dump_router + ".json").c_str(), "wb");
+        if (!rj) { fprintf(stderr, "dump-router: cannot write %s.json\n", g_dump_router.c_str()); return 1; }
+        fprintf(rj, "{\"capture\":\"router\",\"token\":\"%s\",\"last\":%d,\"files\":{\"logits\":\"%s\",\"ids\":\"%s\",\"weights\":\"%s\"},"
+                    "\"shape\":\"%s\",\"logits\":\"raw float32 router logits (before --router-bias)\",\"ids\":\"int32, selection order = descending score\",\"weights\":\"float32, renormalised, sum = route_scale\","
+                    "\"n_prompts\":%zu,\"n_visits\":%zu,\"router_bias\":\"%s\",\"model\":\"%s\",\"projection\":%s,\"engine\":\"%s+%s\"}\n",
+                K == 1 ? "last" : "last_k", K, dump_json_escape(fl).c_str(), dump_json_escape(fi).c_str(), dump_json_escape(fw).c_str(),
+                K == 1 ? "logits [n,48,128], ids [n,48,8], weights [n,48,8]" : "logits [n,K,48,128], ids [n,K,48,8], weights [n,K,48,8] (k = 0 is position N-K, k = K-1 the last prompt token)",
+                NP, NV, dump_json_escape(backend->router_info()).c_str(), dump_json_escape(model_path).c_str(), projection_json.c_str(), INKLING_VERSION, INK_DUMP_GIT_);
+        std::fclose(rj);
+        printf("[dump-router] wrote %s (+ .ids.npy, .w.npy, .json), K=%d, n=%zu\n", g_dump_router.c_str(), K, NP);
+    }
     (void)backend->hidden_dump_enable(false, err);
+    if (!hidden_out) return 0;
     std::string base = out_path;
     if (base.size() > 4 && base.compare(base.size() - 4, 4, ".npy") == 0) base.resize(base.size() - 4);
     std::vector<std::string> files;
@@ -1198,6 +1251,14 @@ int main(int argc, char** argv) {
             g_proj_read = next();
         } else if (a == "--project-read-dir") {
             g_proj_read_dir = next();
+        } else if (a == "--router-bias") {
+            g_router_bias = next();
+        } else if (a == "--router-bias-mode") {
+            g_router_mode = next();
+        } else if (a == "--router-mask") {
+            g_router_mask = next();
+        } else if (a == "--dump-router") {
+            g_dump_router = next();
         } else if (a == "--dump-points") {
             g_dump_points = next();
         } else if (a == "--dump-last") {
@@ -1342,6 +1403,8 @@ int main(int argc, char** argv) {
                    "                          --project-dir multi:A,B,C removes the span of direction.A, .B, .C (orthonormalised, applied one after the other) at every visit and the embedding.\n"
                    "  --project-at write|read|both   (default write) read = project the sublayer inputs (attention Q, K, V; MoE) right before they are consumed; --project-read FILE[:SCALE] and\n"
                    "                          --project-read-dir single:V|per-visit|multi:A,B,C give the read directions (default: the --project file and dir; attn_in.<v>, kv_in.<v>, moe_in.<v> tensors override direction.<v>).\n"
+                   "  --router-bias FILE[:SCALE]   add SCALE x FILE ([48,128] per visit or [24,128] per layer; .npy float32 or a GGUF tensor router_bias) to the router logits; --router-bias-mode logit|select;\n"
+                   "  --router-mask V:E[,V:E...]   forbid expert E at visit V;  --dump-router OUT.npy --prompt-ids @FILE [--dump-last K]   raw router logits [n,(K,)48,128] + OUT.ids.npy / OUT.w.npy [n,(K,)48,8]\n"
                    "  --dump-hidden OUT.npy --prompt-ids @FILE [--dump-points post_moe,attn_in,kv_in,v_in,moe_in,post_attn] [--dump-last K]   one OUT.<point>.npy per point (post_moe = OUT.npy); K = last K prompt positions ([n,K,48,2304])\n"
                    "  --turbo | --turbo-max   opt-in router tail skip presets (answers differ slightly; CUDA and HIP; see docs/INKLING_TURBO.md)\n"
                    "  --kld-eval REF.bin --native PATH\n"
@@ -1433,8 +1496,17 @@ int main(int argc, char** argv) {
     }
 #endif
 
-    if (dump_hidden.empty() && (!g_dump_points.empty() || g_dump_last != 1)) {
-        fprintf(stderr, "--dump-points / --dump-last only work with --dump-hidden\n");
+    if (dump_hidden.empty() && !g_dump_points.empty()) {
+        fprintf(stderr, "--dump-points only works with --dump-hidden\n");
+        return 2;
+    }
+    if (dump_hidden.empty() && g_dump_router.empty() && g_dump_last != 1) {
+        fprintf(stderr, "--dump-last only works with --dump-hidden or --dump-router\n");
+        return 2;
+    }
+    if ((router_requested() || !g_dump_router.empty()) &&
+        (mode_info || mode_export || mode_selfcheck || mode_bench || !tkl_calib.empty() || !tgen_in.empty() || !tkl_corpus.empty() || !kld_ref.empty())) {
+        fprintf(stderr, "--router-bias / --router-mask / --dump-router are not supported with this command (use --serve, a plain run with --gen, --dump-ref, --dump-hidden or --dump-router)\n");
         return 2;
     }
     if (ablate_requested(project_spec, project_dir) &&
@@ -1451,7 +1523,7 @@ int main(int argc, char** argv) {
     if (!tkl_corpus.empty()) return cmd_tail_kl(cfg.model_path, tkl_corpus, tkl_cfgs, tkl_out, tkl_chunk, tkl_only, cfg.bopts, cfg.force_cpu);
     if (!kld_ref.empty()) return cmd_kld_eval(cfg.model_path, kld_ref, cfg.bopts, cfg.force_cpu);
     if (!dump_ref.empty()) return cmd_dump_ref(cfg.model_path, dump_ref, prompt_ids_str, cfg.bopts, cfg.force_cpu, project_spec, project_dir);
-    if (!dump_hidden.empty()) return cmd_dump_hidden(cfg.model_path, dump_hidden, prompt_ids_str, cfg.bopts, cfg.force_cpu, project_spec, project_dir);
+    if (!dump_hidden.empty() || !g_dump_router.empty()) return cmd_dump_hidden(cfg.model_path, dump_hidden, prompt_ids_str, cfg.bopts, cfg.force_cpu, project_spec, project_dir);
     if (ring_check_stride > 0) {
         std::vector<int32_t> rc_ids;
         std::string rc_err;
@@ -1501,6 +1573,16 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (router_requested()) {
+        // --router-bias / --router-mask: start-time only, every refusal is an error (never a silent run without it)
+        std::string rerr;
+        if (!router_apply(*backend, rerr) && rerr.empty()) rerr = "--router-bias failed";
+        if (!rerr.empty()) {
+            if (mode_serve) proto("ERR init: %s", rerr.c_str());
+            else fprintf(stderr, "init: %s\n", rerr.c_str());
+            return 2;
+        }
+    }
     if (ablate_requested(project_spec, project_dir)) {
         // --project: start-time only, so every refusal is an error here (never a silent run without it)
         std::string perr;
