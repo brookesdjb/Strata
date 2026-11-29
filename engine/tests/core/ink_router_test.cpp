@@ -2,6 +2,7 @@
 // oracle of the router select kernel with the bias; host only, no GPU. The kernel is compared with the same oracle by the GPU test (dump + python).
 #include "ink_router.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
